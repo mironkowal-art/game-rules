@@ -2667,6 +2667,8 @@ async function importRules(data, progress) {
     notes: (g.notes || []).map((n) => ({ title: n.title, text: n.text, refs: n.refs || [], ...(n.component ? { component: n.component } : {}) })),
     starterRules: (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) })),
     source: data.source || "", importedAt: serverTimestamp(), importedByName: myName(), pageCount: data.pages.length,
+    // keep the page pictures that were imported separately
+    ...(before.exists() ? Object.fromEntries(["pictureCount", "pictureBooks", "extraBooks"].filter((k) => before.data()[k] !== undefined).map((k) => [k, before.data()[k]])) : {}),
   });
   const keep = new Set(data.pages.map((p) => `${g.id}__${pageKey(p)}`));
   const ops = [
