@@ -1770,9 +1770,24 @@ ${index}`;
   return { pages: Array.isArray(out.pages) ? out.pages.map(String) : [], keywords: Array.isArray(out.keywords) ? out.keywords.map(String) : [] };
 }
 
+// The whole rulebook (only the add-ons in use) goes to Gemini, so it can find every place a rule is mentioned.
+// If that is too big for the free allowance at the moment, it falls back to sending only the most likely pages.
 async function answerQuestion(question) {
   const model = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
   await loadPages();
+  const inUse = state.pages.filter((p) => pageInUse(p));
+  const fullSize = inUse.reduce((n, p) => n + (p.text || "").length, 0);
+  if (fullSize < 600000) {
+    try { return await answerFrom(model, question, inUse, true); }
+    catch (e) {
+      if (!/quota|429|exhausted|too large|token/i.test(String(e?.message || e))) throw e;
+      console.warn("Full rulebook too big right now, using selected pages", e);
+    }
+  }
+  return answerSelected(model, question);
+}
+
+async function answerSelected(model, question) {
   const turns = chatTurns();
   const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
   const pick = await pickPages(model, question, history);
@@ -1792,14 +1807,26 @@ async function answerQuestion(question) {
     if (chosen.length >= 10) break;
     if (!chosen.includes(p)) chosen.push(p);
   }
+  return answerFrom(model, question, chosen, false);
+}
+
+async function answerFrom(model, question, chosen, whole) {
+  const turns = chatTurns();
+  const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
+  const byKey = Object.fromEntries(state.pages.map((p) => [p.key, p]));
+  const setId = selectedSet();
+  const rules = effectiveRules(setId);
+  const notes = (game()?.notes || []).filter((n) => !n.component || activeComponentIds().includes(n.component));
   const decisions = state.activeDecisions.filter((d) => !["dismissed", "house"].includes(d.status));
   const prompt = `You are the rules assistant for the board game "${game().name}" in the group "${house().name}".
 Answer the player's question using ONLY the material below. House rules override the official text; tonight's decisions override both for this game only.
 If the material doesn't settle the question, say so plainly and suggest what the group could decide. Never invent rules.
-Read every page below before answering. A faction's or add-on's own special rule is more specific than a general rule and takes priority over it. If two official pages disagree, say so, name both pages, and say which one applies (house rules settle it if they cover it). Mention exceptions (for example from an add-on) when they exist.
+IMPORTANT: these rulebooks are messy drafts. The same rule is often written in several places (general rules in the Core Rulebook, each faction's special rules in the Civilizations book, optional rules, NPC and Borg rules), sometimes differently. Never answer from the first mention you find. Search ALL the material below for every mention of the topic (the faction, the action, the add-on) before answering.
+A faction's or add-on's own special rule is more specific than a general rule and takes priority over it. If two official pages disagree, say so, name both pages, and say which one applies (house rules settle it if they cover it). Always mention exceptions (for example from the Borg or another add-on) when they exist.
+Check the house rules and the known differences first: if one covers the question, base the answer on it and list it in houseRulesUsed.
 ${components().length ? `This group plays with: base game${componentNames(activeComponentIds()).length ? `, ${componentNames(activeComponentIds()).join(", ")}` : ""}. Factions in play: ${civsInUse().join(", ")}. Ignore rules that only matter for factions or add-ons not listed, unless the question asks about them.` : ""}
 Reply in the same language as the question. Keep it short and practical.
-Refer to pages by their page id in square brackets, e.g. [core-28].
+Refer to pages by their page id in square brackets, one id per bracket, e.g. [core-28] [civ-28].
 
 Earlier in this conversation:
 ${history || "(nothing)"}
@@ -1815,8 +1842,11 @@ ${notes.length ? notes.map((n) => `- ${n.title}: ${n.text.replace(/\s+/g, " ")} 
 TONIGHT'S DECISIONS:
 ${decisions.length ? decisions.map((d) => `- ${d.text.replace(/\s+/g, " ")}`).join("\n") : "(none)"}
 
-OFFICIAL RULE PAGES:
-${chosen.map((p) => `=== [${p.key}] ${bookById(p.book)?.title || p.book}, page ${p.page}\n${p.text.slice(0, 4500)}`).join("\n\n")}
+OFFICIAL RULE PAGES (${whole ? "the complete rulebooks for the add-ons in use" : "the pages most likely to matter"}):
+${chosen.map((p) => `=== [${p.key}] ${bookById(p.book)?.title || p.book}, page ${p.page}${pageComponents(p).length ? ` (${pageComponents(p).map((id) => compById(id)?.name).join(" / ")})` : ""}\n${whole ? p.text : p.text.slice(0, 4500)}`).join("\n\n")}
+
+QUESTION (again): ${question}
+Before answering, check the house rules, the known differences, and every page above that mentions the topic.
 
 Reply with JSON only:
 {"answer": "your answer",
