@@ -47,7 +47,7 @@ const isAppAdmin = () => state.profile?.role === "admin";
 const house = () => state.houses.find((x) => x.id === state.houseId) || null;
 const houseRole = (hs = house()) => hs?.members?.[uid()]?.role || null;
 // The person who created a house is always one of its admins.
-const isHouseAdmin = (hs = house()) => houseRole(hs) === "admin" || (!!hs && hs.createdBy === uid() && !!houseRole(hs));
+const isHouseAdmin = (hs = house()) => !!houseRole(hs) && (houseRole(hs) === "admin" || hs.createdBy === uid() || isAppAdmin());
 const game = () => state.games.find((g) => g.id === state.gameId) || null;
 const books = () => game()?.books || [];
 const bookById = (id) => books().find((b) => b.id === id);
@@ -768,7 +768,7 @@ async function createHouse(name, templateId, withPlayers) {
 
 function viewHouseSettings() {
   const hs = house();
-  if (hs.createdBy === uid() && houseRole(hs) && houseRole(hs) !== "admin") {
+  if ((hs.createdBy === uid() || isAppAdmin()) && houseRole(hs) && houseRole(hs) !== "admin") {
     updateDoc(doc(db, "houses", hs.id), { [`members.${uid()}.role`]: "admin" }).catch(() => {});
   }
   const admin = isHouseAdmin() || isAppAdmin();
