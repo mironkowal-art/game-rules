@@ -15,6 +15,6 @@ export const APP_TITLE = "Game Rules";
 // AI rules assistant (Gemini, free tier via Firebase AI Logic). Turn it on after step "AI assistant" in SETUP.md.
 export const AI_ENABLED = true;
 // reCAPTCHA v3 site key for Firebase App Check (needed by the AI). The site key is public; the secret key goes only into Firebase.
-export const APP_CHECK_SITE_KEY = "6LcrM0ouAAAAACU5RvlZCPMgLaod3USudBV9hT4E";
+export const APP_CHECK_SITE_KEY = ""; // reCAPTCHA v3 key for later: 6LcrM0ouAAAAACU5RvlZCPMgLaod3USudBV9hT4E
 // Which Gemini model to use. If Google retires it, put the name of a current free-tier "flash-lite" or "flash" model here.
 export const AI_MODEL = "gemini-3.5-flash-lite";
