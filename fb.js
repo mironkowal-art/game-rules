@@ -14,6 +14,6 @@ export const {
 export const {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
   doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, collection, query,
-  where, onSnapshot, serverTimestamp, writeBatch, arrayUnion, arrayRemove, deleteField,
+  where, onSnapshot, serverTimestamp, writeBatch, arrayUnion, arrayRemove, deleteField, Timestamp,
   connectFirestoreEmulator,
 } = fs;

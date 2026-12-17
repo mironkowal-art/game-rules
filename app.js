@@ -5,7 +5,7 @@ import {
   signOut, sendPasswordResetEmail, connectAuthEmulator, signInAnonymously,
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
   doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, collection, query, where,
-  onSnapshot, serverTimestamp, writeBatch, arrayUnion, arrayRemove, deleteField, connectFirestoreEmulator,
+  onSnapshot, serverTimestamp, writeBatch, arrayUnion, arrayRemove, deleteField, connectFirestoreEmulator, Timestamp,
 } from "./fb.js";
 
 /* ================================================================== setup */
@@ -44,6 +44,8 @@ const isGuest = () => state.profile?.role === "guest";
 const guestLabel = (name) => `${name} (Guest Account)`;
 const playerLabel = (p) => (p.guest ? guestLabel(p.name) : p.npc ? `${p.name} (NPC)` : p.name);
 const isAppAdmin = () => state.profile?.role === "admin";
+// The Gemini model: an app admin can change it in Admin (settings/app), otherwise the one in config.js.
+const aiModel = () => (state.settings?.aiModel || "").trim() || AI_MODEL;
 const house = () => state.houses.find((x) => x.id === state.houseId) || null;
 const houseRole = (hs = house()) => hs?.members?.[uid()]?.role || null;
 // The person who created a house is always one of its admins.
@@ -2217,7 +2219,7 @@ const pagesOfSource = (id) => state.pages.filter((p) => (id === "official" ? !is
 
 // source: which rulebooks to answer from ("official" or the alternative's id); default = the house's core source
 async function answerQuestion(question, source = coreSource()) {
-  const model = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
+  const model = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
   await loadPages();
   const pool = pagesOfSource(source);
   const fullSize = pool.reduce((n, p) => n + (p.text || "").length, 0);
@@ -2443,7 +2445,7 @@ function voiceControls(onText, { onStart } = {}) {
       clearTimeout(limit); stream.getTracks().forEach((t) => t.stop()); stop = null;
       setBusy(true, "…"); btn.disabled = true;
       try {
-        const ai = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
+        const ai = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
         const text = await ai.transcribe(new Blob(chunks, { type: mr.mimeType }), voiceLangName(lang.value));
         if (text) onText(text); else toast("Didn't catch that. Try again.");
       } catch (e) { console.error(e); toast("Couldn't turn the recording into text. Try again or type it."); }
@@ -2460,7 +2462,7 @@ function voiceControls(onText, { onStart } = {}) {
 async function toSearchWords(text) {
   if (!AI_ENABLED || voiceLang().startsWith("en")) return text;
   try {
-    const ai = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
+    const ai = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
     const out = await ai.json(`Turn this question about the board game "${game()?.name || ""}" into 2-6 English search keywords as they would appear in an English rulebook. Reply as JSON: {"keywords": "word word word"}.\nQuestion: ${text}`);
     return String(out.keywords || text);
   } catch { return text; }
@@ -2583,7 +2585,7 @@ async function viewAdmin() {
         h("td", { class: "small muted" }, g.importedAt ? `imported ${fmtDate(g.importedAt)}` : ""),
         h("td", { class: "small muted" }, g.source || "", g.lastUpdate ? h("div", {}, `Last replaced ${fmtDate(g.lastUpdate.at)}: ${g.lastUpdate.summary}`) : null)))))
         : h("p", { class: "muted" }, "No games yet."),
-      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. A pictures file (….pictures.json) adds pictures of the original pages (the “Original page” switch in Rules). House rules, rooms and results are never touched."),
+      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. A pictures file (….pictures.json) adds pictures of the original pages (the “Original page” switch in Rules). House rules, rooms and results are never touched. A backup file (game-rules-backup-….json) opens the restore window."),
       file,
       h("div", {}, h("button", { class: "primary", onclick: async () => {
         if (!file.files[0]) return toast("Choose the rules file first.", true);
@@ -2591,7 +2593,9 @@ async function viewAdmin() {
         try {
           const data = JSON.parse(await file.files[0].text());
           const say = (m) => (status.textContent = importMsg = m);
-          if (data.format === "page-images/1") await importPictures(data, say); else await importRules(data, say);
+          if (data.format === "page-images/1") await importPictures(data, say);
+          else if (data.format === "backup/1") { importing = false; await restoreDialog(data); return; }
+          else await importRules(data, say);
         }
         catch (err) { fail(err); status.textContent = importMsg = ""; }
         finally { importing = false; }
@@ -2599,12 +2603,8 @@ async function viewAdmin() {
       } }, "Import")),
       status),
     game() ? avatarAdminPanel() : null,
-    h("div", { class: "panel stack" },
-      h("h2", {}, "Backups"),
-      h("p", { class: "small" }, "Download everything in the houses you belong to: rule sets, house rules with history, game rooms with decisions and results, and player names."),
-      h("div", { class: "row" },
-        h("button", { onclick: () => exportBackup().catch(fail) }, "Download backup"),
-        game() && house() ? h("button", { onclick: exportMarkdown }, `${house().name}: ${game().name} house rules (text)`) : null))));
+    AI_ENABLED ? aiModelPanel() : null,
+    await backupsPanel()));
 }
 
 // Pictures of the original pages: one document per page (each well under Firestore's 1 MB limit).
@@ -2727,25 +2727,159 @@ function plain(v) {
 }
 async function exportBackup(only = null) {
   toast("Preparing backup…");
-  const out = { exportedAt: new Date().toISOString(), houses: [] };
-  for (const hs of only ? [only] : state.houses) {
-    const c = (...p) => collection(db, "houses", hs.id, ...p);
-    const entry = { ...plain(hs), rulesets: [], houseRules: [], rooms: [], players: [] };
-    entry.rulesets = (await getDocs(c("rulesets"))).docs.map((d) => plain({ id: d.id, ...d.data() }));
-    entry.players = (await getDocs(c("players"))).docs.map((d) => plain({ id: d.id, ...d.data() }));
-    for (const d of (await getDocs(c("houseRules"))).docs) {
-      const hist = await getDocs(c("houseRules", d.id, "history"));
-      entry.houseRules.push(plain({ id: d.id, ...d.data(), history: hist.docs.map((x) => x.data()) }));
-    }
-    for (const d of (await getDocs(c("rooms"))).docs) {
-      const ds = await getDocs(c("rooms", d.id, "decisions"));
-      entry.rooms.push(plain({ id: d.id, ...d.data(), decisions: ds.docs.map((x) => ({ id: x.id, ...x.data() })) }));
-    }
-    delete entry.inviteCode;
-    out.houses.push(entry);
-  }
-  download(`game-rules-backup-${only ? `${only.name}-`.replace(/[^\w. -]/g, "") : ""}${today()}.json`, JSON.stringify(out, null, 2), "application/json");
+  const snap = await makeSnapshot(only ? [only] : null);
+  download(`game-rules-backup-${only ? `${only.name}-`.replace(/[^\w. -]/g, "") : ""}${today()}.json`, JSON.stringify(snap), "application/json");
 }
+
+function aiModelPanel() {
+  const input = h("input", { type: "text", value: aiModel(), "aria-label": "AI model", spellcheck: false });
+  const out = h("p", { class: "small muted" }, `Default in the app's code: ${AI_MODEL}.`);
+  const test = async () => {
+    out.textContent = `Asking ${input.value.trim()}…`;
+    const ai = await loadAI(fbApp, input.value.trim(), APP_CHECK_SITE_KEY);
+    const r = await ai.json('Reply exactly with this JSON: {"ok": true}');
+    if (!r?.ok) throw new Error("The model answered, but not as expected.");
+    out.textContent = `✓ ${input.value.trim()} works.`;
+  };
+  return h("div", { class: "panel stack" },
+    h("h2", {}, "AI model"),
+    h("p", { class: "small" }, "Google retires Gemini models every year or so. When that happens, Ask AI shows a message saying the model isn't available. Then put a newer model name here (the list is in ",
+      h("a", { href: "https://firebase.google.com/docs/ai-logic/models", target: "_blank", rel: "noopener" }, "Firebase's model list"), "; pick a “flash-lite” or “flash” one), test it and save."),
+    h("div", { class: "row" }, h("div", { class: "grow" }, input),
+      h("button", { onclick: () => test().catch((e) => { out.textContent = `✗ ${e.message}`; }) }, "Test"),
+      h("button", { class: "primary", onclick: async () => {
+        const name = input.value.trim();
+        if (!/^[a-z0-9][a-z0-9.\-]{2,60}$/i.test(name)) return toast("That doesn't look like a model name.", true);
+        try {
+          await setDoc(doc(db, "settings", "app"), { aiModel: name === AI_MODEL ? "" : name, updatedAt: serverTimestamp(), updatedByName: myName() }, { merge: true });
+          state.settings = { ...(state.settings || {}), aiModel: name === AI_MODEL ? "" : name };
+          toast(`Ask AI now uses ${name}.`);
+        } catch (e) { fail(e); }
+      } }, "Save")),
+    out);
+}
+
+/* ================================================================ backups */
+
+// A backup is a list of { path, data } for every document of the houses: the house itself, its rule sets,
+// house rules (with history), players, votes, and game rooms (with decisions). Dates are kept as { __ts }.
+// Photos are left out (they're large). Snapshots are saved in Firestore (backups/…), app admins only.
+const HOUSE_SUBS = { rulesets: [], players: [], votes: [], houseRules: ["history"], rooms: ["decisions"] };
+const BACKUP_KEEP = 30, BACKUP_EVERY_H = 20, PART = 400000;
+const encTs = (v) => (v?.toDate ? { __ts: v.toDate().toISOString() } : Array.isArray(v) ? v.map(encTs)
+  : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encTs(x)])) : v);
+const decTs = (v) => (v && typeof v === "object" && !Array.isArray(v) && typeof v.__ts === "string" && Object.keys(v).length === 1
+  ? Timestamp.fromDate(new Date(v.__ts)) : Array.isArray(v) ? v.map(decTs)
+  : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decTs(x)])) : v);
+
+async function makeSnapshot(only = null) {
+  const houses = only || (isAppAdmin()
+    ? (await getDocs(collection(db, "houses"))).docs.map((d) => ({ id: d.id, ...d.data() }))
+    : state.houses);
+  const docs = [];
+  for (const hs of houses) {
+    const hd = await getDoc(doc(db, "houses", hs.id));
+    if (!hd.exists()) continue;
+    docs.push({ path: `houses/${hs.id}`, data: encTs(hd.data()) });
+    for (const [sub, kids] of Object.entries(HOUSE_SUBS)) {
+      for (const d of (await getDocs(collection(db, "houses", hs.id, sub))).docs) {
+        docs.push({ path: `houses/${hs.id}/${sub}/${d.id}`, data: encTs(d.data()) });
+        for (const kid of kids) for (const k of (await getDocs(collection(db, "houses", hs.id, sub, d.id, kid))).docs)
+          docs.push({ path: `houses/${hs.id}/${sub}/${d.id}/${kid}/${k.id}`, data: encTs(k.data()) });
+      }
+    }
+  }
+  return { format: "backup/1", createdAt: new Date().toISOString(), byName: myName(),
+    houses: houses.map((x) => ({ id: x.id, name: x.name || x.id })), docs };
+}
+
+async function listBackups() {
+  const list = (await getDocs(collection(db, "backups"))).docs.map((d) => ({ id: d.id, ...d.data() }));
+  return list.sort((a, b) => (toDate(b.createdAt)?.getTime() || 0) - (toDate(a.createdAt)?.getTime() || 0));
+}
+async function saveBackup(auto) {
+  const snap = await makeSnapshot();
+  const text = JSON.stringify(snap);
+  const id = `${new Date().toISOString().replace(/[:.]/g, "-")}${auto ? "-auto" : ""}`;
+  const parts = Math.max(1, Math.ceil(text.length / PART));
+  for (let i = 0; i < parts; i++) await setDoc(doc(db, "backups", id, "parts", String(i).padStart(3, "0")), { data: text.slice(i * PART, (i + 1) * PART) });
+  await setDoc(doc(db, "backups", id), { createdAt: serverTimestamp(), byName: myName(), auto: !!auto, parts,
+    houses: snap.houses, docCount: snap.docs.length, size: text.length });
+  // keep the newest BACKUP_KEEP automatic backups (manual ones stay until deleted)
+  const autos = (await listBackups()).filter((b) => b.auto);
+  for (const old of autos.slice(BACKUP_KEEP)) await deleteBackup(old.id);
+  return id;
+}
+async function loadBackup(id) {
+  const parts = (await getDocs(collection(db, "backups", id, "parts"))).docs.sort((a, b) => a.id.localeCompare(b.id));
+  return JSON.parse(parts.map((d) => d.data().data).join(""));
+}
+async function deleteBackup(id) {
+  for (const d of (await getDocs(collection(db, "backups", id, "parts"))).docs) await deleteDoc(d.ref || doc(db, "backups", id, "parts", d.id));
+  await deleteDoc(doc(db, "backups", id));
+}
+// Runs quietly when an app admin opens the app: a new snapshot if the last one is older than BACKUP_EVERY_H hours.
+let autoBackupDone = false;
+async function autoBackup() {
+  if (autoBackupDone || !isAppAdmin() || !navigator.onLine) return;
+  autoBackupDone = true;
+  const newest = (await listBackups())[0];
+  if (newest && Date.now() - (toDate(newest.createdAt)?.getTime() || 0) < BACKUP_EVERY_H * 3600e3) return;
+  await saveBackup(true);
+}
+
+// Puts back every document of the chosen houses as it was in the backup. Things created after the backup stay.
+async function restoreDialog(snap) {
+  if (snap?.format !== "backup/1" || !Array.isArray(snap.docs)) return toast("That isn't a backup file from this app.", true);
+  const boxes = snap.houses.map((x) => h("label", { class: "row" }, h("input", { type: "checkbox", value: x.id, checked: true }),
+    h("span", {}, x.name, h("span", { class: "muted small" }, ` · ${snap.docs.filter((d) => d.path === `houses/${x.id}` || d.path.startsWith(`houses/${x.id}/`)).length} items`))));
+  const ok = await dialog("Restore from backup", h("div", { class: "stack" },
+    h("p", {}, `Backup from ${new Date(snap.createdAt).toLocaleString()}${snap.byName ? ` by ${snap.byName}` : ""}.`),
+    h("p", { class: "small muted" }, "Everything in the ticked houses goes back to how it was in the backup: deleted rules, rule sets, rooms and the house itself come back, and changes made since are undone. Things created after the backup stay. Photos aren't in backups."),
+    h("div", { class: "stack" }, boxes)),
+    [{ label: "Cancel" }, { label: "Restore", class: "danger", value: true }]);
+  if (!ok) return;
+  const ids = boxes.map((b) => b.querySelector("input")).filter((i) => i.checked).map((i) => i.value);
+  const docs = snap.docs.filter((d) => ids.some((id) => d.path === `houses/${id}` || d.path.startsWith(`houses/${id}/`)));
+  if (!docs.length) return;
+  // the house documents first (their rules decide the rest)
+  docs.sort((a, b) => a.path.split("/").length - b.path.split("/").length);
+  for (let i = 0; i < docs.length; i += 400) {
+    const batch = writeBatch(db);
+    for (const d of docs.slice(i, i + 400)) batch.set(doc(db, ...d.path.split("/")), decTs(d.data));
+    await batch.commit();
+    toast(`Restoring… ${Math.min(i + 400, docs.length)} of ${docs.length}`);
+  }
+  toast(`Restored ${docs.length} items.`);
+  route();
+}
+
+async function backupsPanel() {
+  const box = h("div", { class: "stack" }, h("p", { class: "muted small" }, "Loading backups…"));
+  const draw = async () => {
+    let list = [];
+    try { list = await listBackups(); } catch (e) { box.replaceChildren(h("p", { class: "notice small" }, `Can't read backups: ${e.message}`)); return; }
+    box.replaceChildren(
+      list.length ? h("table", {}, h("tbody", {}, list.map((b) => h("tr", {},
+        h("td", {}, fmtDate(b.createdAt), b.auto ? h("span", { class: "muted small" }, " · automatic") : h("span", { class: "muted small" }, ` · by ${b.byName || "?"}`)),
+        h("td", { class: "small muted" }, `${(b.houses || []).map((x) => x.name).join(", ") || "no houses"} · ${b.docCount || 0} items`),
+        h("td", {}, h("div", { class: "row" },
+          h("button", { class: "small-btn", onclick: async () => { try { const s = await loadBackup(b.id); download(`game-rules-backup-${b.id}.json`, JSON.stringify(s), "application/json"); } catch (e) { fail(e); } } }, "Download"),
+          h("button", { class: "small-btn", onclick: async () => { try { await restoreDialog(await loadBackup(b.id)); } catch (e) { fail(e); } } }, "Restore…"),
+          h("button", { class: "small-btn danger", onclick: async () => { if (await confirmBox("Delete this backup?", "It can't be brought back.", "Delete", true)) { await deleteBackup(b.id).catch(fail); draw(); } } }, "Delete")))))))
+        : h("p", { class: "muted small" }, "No backups yet."));
+  };
+  draw();
+  return h("div", { class: "panel stack" },
+    h("h2", {}, "Backups"),
+    h("p", { class: "small" }, `Every house is backed up automatically: when you (or another app admin) open the app and the last backup is over ${BACKUP_EVERY_H} hours old, a new one is saved here. The newest ${BACKUP_KEEP} automatic backups are kept. They cover houses, rule sets, house rules with history, votes, game rooms with decisions and results, and player names (not photos). Download one now and then to keep a copy off Firebase too. A downloaded backup can be restored with Import above.`),
+    h("div", { class: "row" },
+      h("button", { onclick: async (e) => { e.currentTarget.disabled = true; try { await saveBackup(false); toast("Backup saved."); } catch (err) { fail(err); } draw(); e.target.disabled = false; } }, "Back up now"),
+      h("button", { onclick: () => exportBackup().catch(fail) }, "Download a fresh backup"),
+      game() && house() ? h("button", { onclick: exportMarkdown }, `${house().name}: ${game().name} house rules (text)`) : null),
+    box);
+}
+
 function exportMarkdown() {
   const lines = [`# ${house().name}: ${game().name} house rules`, "", `Exported ${new Date().toLocaleDateString()}`, ""];
   for (const s of rulesetsForGame()) {
@@ -2826,8 +2960,11 @@ if (String(firebaseConfig.apiKey || "").startsWith("PASTE")) {
       } catch (e) { fail(e); }
       $("who-name").textContent = `${myDisplayName()}${isAppAdmin() ? " · app admin" : ""}`;
     }
+    state.settings = null;
+    if (user && (approved() || isGuest())) { try { state.settings = (await getDoc(doc(db, "settings", "app"))).data() || null; } catch { /* offline or not set */ } }
     drawNav(); drawPickers();
     if (approved()) startGlobalListeners();
+    if (isAppAdmin()) setTimeout(() => autoBackup().catch((e) => console.warn("Automatic backup failed:", e)), 6000);
     if (isGuest()) { try { await startGuest(); } catch (e) { fail(e); } }
     route();
   });

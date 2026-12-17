@@ -2,9 +2,18 @@
 // No API key lives in this site: Firebase handles access for the project.
 const V = "13.5.1";
 
-let model = null;
+const models = {};
+// Turn Google's error messages into ones the group can act on.
+function friendly(e, modelName) {
+  const m = String(e?.message || e);
+  if (/not.?found|404|is not supported|unsupported model|deprecat|retired|no longer (available|supported)|unknown model|invalid model/i.test(m))
+    return new Error(`The AI model "${modelName}" isn't available any more (Google retires models now and then). An app admin can pick a newer one in Admin → AI model.`);
+  if (/429|quota|rate.?limit|resource.?exhausted/i.test(m))
+    return new Error("The AI's free daily limit is used up. It works again tomorrow (or in a few minutes, if many questions were asked at once).");
+  return e instanceof Error ? e : new Error(m);
+}
 export async function loadAI(fbApp, modelName, appCheckKey = "") {
-  if (model) return model;
+  if (models[modelName]) return models[modelName];
   // App Check proves to Google that AI requests come from this app (Firebase requires it for AI Logic).
   if (appCheckKey) {
     const ac = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app-check.js`);
@@ -17,7 +26,7 @@ export async function loadAI(fbApp, modelName, appCheckKey = "") {
   const ai = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-ai.js`);
   const instance = ai.getAI(fbApp, { backend: new ai.GoogleAIBackend() });
   const gm = ai.getGenerativeModel(instance, { model: modelName, generationConfig: { temperature: 0.2, responseMimeType: "application/json" } });
-  model = {
+  const model = {
     // Turn a short voice recording into text (used where the browser has no speech recognition of its own).
     async transcribe(blob, language) {
       const data = await blobToBase64(blob);
@@ -28,12 +37,14 @@ export async function loadAI(fbApp, modelName, appCheckKey = "") {
       return String(out.text || "").trim();
     },
     async json(prompt) {
-      const res = await gm.generateContent(prompt);
+      let res;
+      try { res = await gm.generateContent(prompt); } catch (e) { throw friendly(e, modelName); }
       const text = res.response.text();
       try { return JSON.parse(text); }
       catch { const m = text.match(/\{[\s\S]*\}/); if (m) return JSON.parse(m[0]); throw new Error("The AI gave an answer the app couldn't read. Try again."); }
     },
   };
+  models[modelName] = model;
   return model;
 }
 

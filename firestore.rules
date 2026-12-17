@@ -1,8 +1,8 @@
 rules_version = '2';
 
 // Security rules for the Game Rules app (houses, rule sets, game rooms, guests).
-// The owner (below) is the app admin, who imports games and approves accounts that
-// didn't come through a house invite link (invite links approve people automatically).
+// The owner (below) is the first app admin. App admins (users with role 'admin', set on the Accounts page)
+// import games, approve accounts that didn't come through a house invite link, and keep backups.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -74,6 +74,20 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // backups of every house (saved automatically when an app admin opens the app)
+    match /backups/{bid} {
+      allow read, write: if isAppAdmin();
+      match /parts/{pid} {
+        allow read, write: if isAppAdmin();
+      }
+    }
+
+    // app settings (the AI model): everyone reads, app admins change
+    match /settings/{sid} {
+      allow read: if approved() || myRole() == 'guest';
+      allow write: if isAppAdmin();
+    }
+
     // faction pictures (avatars) per game
     match /avatars/{aid} {
       allow read: if approved() || myRole() == 'guest';
@@ -127,6 +141,12 @@ service cloud.firestore {
             && resource.data.memberUids.removeAll(request.resource.data.memberUids).hasOnly([request.auth.uid]));
 
       allow delete: if houseAdmin(hid);
+
+      // app admins can read and restore every house (backups)
+      allow read, create, update: if isAppAdmin();
+      match /{sub}/{rest=**} {
+        allow read, write: if isAppAdmin();
+      }
 
       // Rule sets and house rules: members read, house admins write. History is append-only.
       match /rulesets/{setId} {
