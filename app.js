@@ -819,6 +819,15 @@ async function viewRules(currentKey, params) {
 
   const drawChips = () => chips.replaceChildren(...[{ id: "", short: "All books" }, ...books()].map((b) =>
     h("button", { class: "chip" + (rulesUi.book === b.id ? " on" : ""), onclick: () => { rulesUi.book = b.id; drawChips(); drawResults(); } }, b.short)));
+  const upd = game()?.lastUpdate;
+  const updAt = toDate(upd?.at);
+  const updKey = `seenUpdate:${state.gameId}:${updAt?.getTime() || 0}`;
+  const showUpd = upd && updAt && Date.now() - updAt.getTime() < 30 * 864e5 && !localStorage.getItem(updKey);
+  const updatedPages = new Set(updAt && Date.now() - updAt.getTime() < 30 * 864e5 ? upd.changedPages || [] : []);
+  const updNotice = showUpd ? h("div", { class: "notice small spread" },
+    h("span", {}, h("strong", {}, "Official rules updated "), `${fmtDate(updAt)}${upd.byName ? ` by ${upd.byName}` : ""}: ${upd.summary}.`,
+      updatedPages.size ? " Changed pages are marked \"updated\"." : ""),
+    h("button", { class: "link small", onclick: (e) => { try { localStorage.setItem(updKey, "1"); } catch {} e.target.closest(".notice").remove(); } }, "OK")) : null;
   const active = activeComponentIds();
   const visible = rulesUi.showAll ? state.pages : state.pages.filter((p) => pageInUse(p, active));
   const hiddenCount = state.pages.length - state.pages.filter((p) => pageInUse(p, active)).length;
@@ -835,6 +844,7 @@ async function viewRules(currentKey, params) {
         h("span", { class: "spread" }, h("span", { class: "ref" }, refLabel(p)),
           h("span", { class: "row" },
             roomDec[p.key] ? h("span", { class: "tag game" }, "tonight") : null,
+            updatedPages.has(p.key) ? h("span", { class: "tag later" }, "updated") : null,
             byPage[p.key] ? h("span", { class: "tag house" }, `${byPage[p.key].length} house rule${byPage[p.key].length > 1 ? "s" : ""}`) : null)),
         h("span", {}, p.headings.slice(0, 3).join(" · ") || "(pictures)"),
         rulesUi.q ? h("span", { class: "snip" }, snippet(p.text, rulesUi.q)) : null)),
@@ -888,6 +898,7 @@ async function viewRules(currentKey, params) {
     h("div", { class: "panel stack" },
       h("label", { class: "row small" }, h("span", {}, "House rules:"), h("div", { class: "grow" }, setSel)),
       inRoomNow ? h("p", { class: "muted small" }, "Set by the room you're playing in.") : null,
+      updNotice,
       h("div", { class: "row search-row" }, h("div", { class: "grow" }, searchBox),
         voiceControls(async (said) => {
           searchBox.value = said; toast(AI_ENABLED && !voiceLang().startsWith("en") ? `Heard: “${said}”. Searching in English…` : `Heard: “${said}”`);
@@ -2024,7 +2035,7 @@ async function viewAdmin() {
       state.games.length ? h("table", {}, h("tbody", {}, state.games.map((g) => h("tr", {},
         h("td", {}, h("strong", {}, g.name)), h("td", { class: "small" }, `${counts[g.id] || 0} pages`),
         h("td", { class: "small muted" }, g.importedAt ? `imported ${fmtDate(g.importedAt)}` : ""),
-        h("td", { class: "small muted" }, g.source || "")))))
+        h("td", { class: "small muted" }, g.source || "", g.lastUpdate ? h("div", {}, `Last replaced ${fmtDate(g.lastUpdate.at)}: ${g.lastUpdate.summary}`) : null)))))
         : h("p", { class: "muted" }, "No games yet."),
       h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. House rules, rooms and results are never touched."),
       file,
@@ -2049,14 +2060,51 @@ async function importRules(data, progress) {
   if (data.format !== "rules-data/2" || !data.game?.id || !Array.isArray(data.pages)) throw new Error("That isn't a rules data file for this app.");
   const g = data.game;
   if (!/^[a-z0-9-]{2,30}$/.test(g.id)) throw new Error("The file has an invalid game id.");
+  // Compare with what's already there, so the admin and every house see what changed.
+  const before = await getDoc(doc(db, "games", g.id));
+  const old = await getDocs(query(collection(db, "rulePages"), where("game", "==", g.id)));
+  let lastUpdate = null;
+  if (before.exists()) {
+    const prev = before.data();
+    const when = fmtDate(prev.importedAt);
+    if (!(await confirmBox(`Replace the official rules for ${g.name}?`,
+      `They were imported ${when}${prev.source ? ` (${prev.source})` : ""}. The new file${data.source ? ` (${data.source})` : ""} replaces that text. House rules, rooms and results are not touched.`, "Replace"))) {
+      progress("Import cancelled. Nothing was changed."); return;
+    }
+    const oldPages = new Map(old.docs.map((d) => [d.id.split("__")[1], d.data()]));
+    const changed = [], added = [];
+    for (const p of data.pages) {
+      const k = pageKey(p), o = oldPages.get(k);
+      if (!o) added.push(k);
+      else if ((o.text || "") !== (p.text || "") || (o.headings || []).join("|") !== (p.headings || []).join("|")) changed.push(k);
+    }
+    const newKeys = new Set(data.pages.map(pageKey));
+    const removed = [...oldPages.keys()].filter((k) => !newKeys.has(k));
+    const oldComps = (prev.components || []).map((c) => c.id), newComps = (g.components || []).map((c) => c.id);
+    const addonsAdded = (g.components || []).filter((c) => !oldComps.includes(c.id)).map((c) => c.name);
+    const addonsRemoved = (prev.components || []).filter((c) => !newComps.includes(c.id)).map((c) => c.name);
+    const settingsChanged = JSON.stringify([prev.components, prev.victoryTypes, prev.civs, prev.starterRules]) !== JSON.stringify([g.components || [], g.victoryTypes || [], g.civs || [], (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) }))]);
+    const parts = [];
+    if (changed.length) parts.push(`${changed.length} page(s) changed`);
+    if (added.length) parts.push(`${added.length} added`);
+    if (removed.length) parts.push(`${removed.length} removed`);
+    if (addonsAdded.length) parts.push(`new add-ons: ${addonsAdded.join(", ")}`);
+    if (addonsRemoved.length) parts.push(`add-ons dropped: ${addonsRemoved.join(", ")}`);
+    if (!parts.length && settingsChanged) parts.push("factions, add-ons or win types updated");
+    lastUpdate = {
+      summary: parts.join(", ") || "no changes to the text",
+      changedPages: [...changed, ...added].slice(0, 200), removedPages: removed.slice(0, 200),
+      previousImport: prev.importedAt || null, previousSource: prev.source || "",
+    };
+  }
   progress("Saving game…");
   await setDoc(doc(db, "games", g.id), {
+    ...(lastUpdate ? { lastUpdate: { ...lastUpdate, at: serverTimestamp(), byName: myName() } } : {}),
     name: g.name, short: g.short || g.name, books: g.books || [], civs: g.civs || [], victoryTypes: g.victoryTypes || [],
     components: g.components || [],
     starterRules: (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) })),
     source: data.source || "", importedAt: serverTimestamp(), importedByName: myName(), pageCount: data.pages.length,
   });
-  const old = await getDocs(query(collection(db, "rulePages"), where("game", "==", g.id)));
   const keep = new Set(data.pages.map((p) => `${g.id}__${pageKey(p)}`));
   const ops = [
     ...data.pages.map((p) => (b) => b.set(doc(db, "rulePages", `${g.id}__${pageKey(p)}`), { game: g.id, book: p.book, page: p.page, headings: p.headings || [], text: p.text || "" })),
@@ -2071,7 +2119,7 @@ async function importRules(data, progress) {
   if (state.gameId !== g.id) { state.gameId = g.id; localStorage.setItem("gameId", g.id); restartHouse(); }
   state.pagesFor = null;
   drawPickers();
-  progress(`Done: ${data.pages.length} pages loaded for ${g.name}.${data.houseRules?.length ? ` Its ${data.houseRules.length} starter house rules can be added from each house's House rules page.` : ""}`);
+  progress(`Done: ${data.pages.length} pages loaded for ${g.name}.${lastUpdate ? ` Replaced the earlier version: ${lastUpdate.summary}.` : ""}${data.houseRules?.length ? ` Its ${data.houseRules.length} starter house rules can be added from each house's House rules page.` : ""}`);
   toast("Rules imported.");
 }
 
