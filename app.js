@@ -2761,10 +2761,36 @@ function drawOffline() {
 window.addEventListener("online", () => { drawOffline(); toast("Back online. Changes are syncing."); });
 window.addEventListener("offline", drawOffline);
 
+/* ================================================================ install */
+
+// Android/desktop Chrome: use the browser's own install prompt. Elsewhere (or if it was dismissed): show how to do it by hand.
+let installEvent = null;
+const isInstalled = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+function drawInstall() { $("install").hidden = isInstalled(); }
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvent = e; drawInstall(); });
+window.addEventListener("appinstalled", () => { installEvent = null; drawInstall(); toast("Installed. Open Game Rules from your home screen."); });
+$("install").addEventListener("click", async () => {
+  if (installEvent) {
+    installEvent.prompt();
+    const { outcome } = await installEvent.userChoice.catch(() => ({}));
+    if (outcome === "accepted") installEvent = null;
+    return;
+  }
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const android = /android/i.test(navigator.userAgent);
+  dialog("Install Game Rules", h("div", { class: "stack" },
+    ios ? h("ol", {}, h("li", {}, "Open this page in Safari."), h("li", {}, "Tap the Share button (square with an arrow)."), h("li", {}, "Tap \u201cAdd to Home Screen\u201d, then \u201cAdd\u201d."))
+      : android ? h("ol", {}, h("li", {}, "Open this page in Chrome."), h("li", {}, "Tap the \u22ee menu at the top right."), h("li", {}, "Tap \u201cInstall app\u201d (or \u201cAdd to Home screen\u201d), then \u201cInstall\u201d."))
+      : h("ol", {}, h("li", {}, "Open this page in Chrome or Edge."), h("li", {}, "Click the install icon at the right end of the address bar, or the \u22ee menu \u2192 \u201cInstall Game Rules\u201d.")),
+    h("p", { class: "muted small" }, "It opens in its own window without the browser bar, works offline, and stays signed in. Updates arrive by themselves.")),
+    [{ label: "OK", class: "primary" }]);
+});
+
 /* ================================================================== start */
 
 document.title = APP_TITLE;
 drawOffline();
+drawInstall();
 $("brand").textContent = APP_TITLE;
 $("signout").addEventListener("click", async () => {
   if (isGuest() && !(await confirmBox("Leave the game?", "You'll stop following this game on this phone. Open the guest link again to come back.", "Leave"))) return;

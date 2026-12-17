@@ -218,3 +218,6 @@ h2.inline { display: inline; }
 .official.md li { margin: .15rem 0; }
 .official.md { margin-top: .6rem; }
 .official.md li.sub { margin-left: 1.2rem; list-style: circle; }
+
+.install-btn { font-size: .85rem; padding: .3rem .7rem; border-radius: 999px; background: transparent; border: 1px solid var(--accent); color: var(--accent); white-space: nowrap; }
+.install-btn:hover { background: #f2a5411a; }
