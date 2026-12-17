@@ -1752,14 +1752,17 @@ function chatTurns() {
 
 // Step 1: the AI picks the pages to read from a list of page headings (works for questions in any language).
 async function pickPages(model, question, history) {
-  const index = state.pages.filter((p) => pageInUse(p)).map((p) => `${p.key} | ${bookById(p.book)?.short || p.book} p.${p.page} | ${p.headings.slice(0, 8).join("; ")}`).join("\n");
+  const index = state.pages.filter((p) => pageInUse(p)).map((p) => {
+    const comps = pageComponents(p).map((id) => compById(id)?.name).filter(Boolean);
+    return `${p.key} | ${bookById(p.book)?.short || p.book} p.${p.page}${comps.length && !(comps.length === 1 && compById(pageComponents(p)[0])?.base) ? ` (${comps.join(" / ")})` : ""} | ${p.headings.slice(0, 20).join("; ")}`;
+  }).join("\n");
   const prompt = `You help players find rules in the board game "${game().name}".
 Below is an index of the rulebook pages: page id | book and page | headings on that page.
-Pick the pages most likely to answer the question. Also give English search keywords for it.
+Pick the pages most likely to answer the question. Include both the general rule and any faction- or add-on-specific pages about it (special rules are often in the Civilizations book). Also give English search keywords for it.
 Earlier in this conversation: ${history || "(nothing)"}
 Question: ${question}
 
-Reply with JSON only: {"pages": ["page id", ...up to 6], "keywords": ["word", ...up to 8]}
+Reply with JSON only: {"pages": ["page id", ...up to 8], "keywords": ["word", ...up to 8]}
 
 INDEX
 ${index}`;
@@ -1777,15 +1780,23 @@ async function answerQuestion(question) {
   const chosen = [];
   for (const k of pick.pages) if (byKey[k] && !chosen.includes(byKey[k])) chosen.push(byKey[k]);
   const setId = selectedSet();
+  const rules = effectiveRules(setId);
+  // Pages that a relevant house rule or known conflict points to belong in the answer too.
+  const qWords = terms(`${question} ${pick.keywords.join(" ")}`);
+  const relevant = (text) => { const t = text.toLowerCase(); return qWords.filter((w) => w.length > 3 && t.includes(w)).length >= 2; };
+  const notes = (game()?.notes || []).filter((n) => !n.component || activeComponentIds().includes(n.component));
+  for (const x of [...rules.filter((r) => relevant(`${r.title} ${r.body}`)), ...notes.filter((n) => relevant(`${n.title} ${n.text}`))]) {
+    for (const ref of x.refs || []) { const pg = byKey[pageKey(ref)]; if (pg && !chosen.includes(pg) && chosen.length < 10) chosen.push(pg); }
+  }
   for (const p of searchPages(pick.keywords.join(" "), "", rulesByPage(setId), state.pages.filter((x) => pageInUse(x))).slice(0, 8)) {
-    if (chosen.length >= 8) break;
+    if (chosen.length >= 10) break;
     if (!chosen.includes(p)) chosen.push(p);
   }
-  const rules = effectiveRules(setId);
   const decisions = state.activeDecisions.filter((d) => !["dismissed", "house"].includes(d.status));
   const prompt = `You are the rules assistant for the board game "${game().name}" in the group "${house().name}".
 Answer the player's question using ONLY the material below. House rules override the official text; tonight's decisions override both for this game only.
 If the material doesn't settle the question, say so plainly and suggest what the group could decide. Never invent rules.
+Read every page below before answering. A faction's or add-on's own special rule is more specific than a general rule and takes priority over it. If two official pages disagree, say so, name both pages, and say which one applies (house rules settle it if they cover it). Mention exceptions (for example from an add-on) when they exist.
 ${components().length ? `This group plays with: base game${componentNames(activeComponentIds()).length ? `, ${componentNames(activeComponentIds()).join(", ")}` : ""}. Factions in play: ${civsInUse().join(", ")}. Ignore rules that only matter for factions or add-ons not listed, unless the question asks about them.` : ""}
 Reply in the same language as the question. Keep it short and practical.
 Refer to pages by their page id in square brackets, e.g. [core-28].
@@ -1797,6 +1808,9 @@ QUESTION: ${question}
 
 HOUSE RULES (set "${rulesetName(setId)}"):
 ${rules.length ? rules.map((r) => `- ${r.title}: ${r.body.replace(/\s+/g, " ")} (pages: ${(r.refs || []).map(pageKey).join(", ") || "none"})`).join("\n") : "(none)"}
+
+KNOWN DIFFERENCES BETWEEN THE BOOKS:
+${notes.length ? notes.map((n) => `- ${n.title}: ${n.text.replace(/\s+/g, " ")} (pages: ${(n.refs || []).map(pageKey).join(", ")})`).join("\n") : "(none)"}
 
 TONIGHT'S DECISIONS:
 ${decisions.length ? decisions.map((d) => `- ${d.text.replace(/\s+/g, " ")}`).join("\n") : "(none)"}
@@ -2102,6 +2116,7 @@ async function importRules(data, progress) {
     ...(lastUpdate ? { lastUpdate: { ...lastUpdate, at: serverTimestamp(), byName: myName() } } : {}),
     name: g.name, short: g.short || g.name, books: g.books || [], civs: g.civs || [], victoryTypes: g.victoryTypes || [],
     components: g.components || [],
+    notes: (g.notes || []).map((n) => ({ title: n.title, text: n.text, refs: n.refs || [], ...(n.component ? { component: n.component } : {}) })),
     starterRules: (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) })),
     source: data.source || "", importedAt: serverTimestamp(), importedByName: myName(), pageCount: data.pages.length,
   });
