@@ -52,6 +52,9 @@ const game = () => state.games.find((g) => g.id === state.gameId) || null;
 const books = () => game()?.books || [];
 const bookById = (id) => books().find((b) => b.id === id);
 const defaultSetId = (gid = state.gameId) => `default-${gid}`;
+// Built-in set on the alternative rulebook (UCR for Star Trek): the original text with your house rules on top, kept apart from Default.
+const altSetId = (gid = state.gameId) => (typeof altComp === "function" && altComp() ? `default-${gid}-${altComp().id}` : null);
+const isBuiltInSet = (id) => id === defaultSetId() || (!!id && id === altSetId());
 
 /* Add-ons: which factions/expansions a house owns, and which a game room uses */
 const components = () => game()?.components || [];
@@ -211,12 +214,13 @@ const refsHelp = () => `Pages, e.g.: ${books().slice(0, 3).map((b, i) => `${b.id
 
 function rulesetsForGame() {
   const list = state.rulesets.filter((s) => s.id !== defaultSetId());
-  return [{ id: defaultSetId(), name: "Default", kind: "default", base: "official" }, ...list.sort(byText((s) => s.name))];
+  const alt = altSetId() ? [{ id: altSetId(), name: "Default", kind: "default", base: altComp().id }] : [];
+  return [{ id: defaultSetId(), name: "Default", kind: "default", base: "official" }, ...alt, ...list.filter((s) => s.id !== altSetId()).sort(byText((s) => s.name))];
 }
 // Which original rulebooks a set is built on ("official" or an alternative source such as UCR). The originals are never changed.
-const rulesetBase = (id) => (id === defaultSetId() || !id ? "official" : state.rulesets.find((s) => s.id === id)?.base || "official");
+const rulesetBase = (id) => (id === defaultSetId() || !id ? "official" : id === altSetId() ? altComp().id : state.rulesets.find((s) => s.id === id)?.base || "official");
 const setLabel = (s) => `${s.name}${typeof altComp === "function" && altComp() ? ` · ${sourceName(rulesetBase(s.id))}` : ""}`;
-const rulesetName = (id) => (id === defaultSetId() || !id ? "Default" : state.rulesets.find((s) => s.id === id)?.name || "Unknown set");
+const rulesetName = (id) => (id === defaultSetId() || !id ? "Default" : id === altSetId() ? `Default (${sourceName(altComp().id)})` : state.rulesets.find((s) => s.id === id)?.name || "Unknown set");
 const selectedSetKey = () => `rs:${state.houseId}:${state.gameId}`;
 function selectedSet() {
   const r = activeRoom();
@@ -231,6 +235,7 @@ function effectiveRules(setId) {
   const active = state.rules.filter((r) => r.status !== "archived");
   const def = active.filter((r) => (r.rulesetId || defaultSetId()) === defaultSetId());
   if (setId === defaultSetId()) return def.map((r) => ({ ...r, origin: "default" }));
+  if (setId && setId === altSetId()) return active.filter((r) => r.rulesetId === setId).map((r) => ({ ...r, origin: "default" })).sort(byText((r) => r.title));
   const own = active.filter((r) => r.rulesetId === setId);
   const set = state.rulesets.find((x) => x.id === setId);
   if (set && (set.inherits === false || rulesetBase(setId) !== "official")) return own.map((r) => ({ ...r, origin: "own" })).sort(byText((r) => r.title));
@@ -257,7 +262,7 @@ function snippet(text, q, len = 140) {
   return (start > 0 ? "…" : "") + text.slice(start, start + len).replace(/\s+/g, " ") + "…";
 }
 /* Page text is light markdown: "### heading", "- item" / "1. item" lists, blank-line paragraphs. Older raw text still shows fine. */
-function mdBlocks(text, q) {
+function mdBlocks(text, q, book) {
   const out = [];
   for (const block of (text || "").split(/\n{2,}/)) {
     const lines = block.split("\n").filter((l) => l.trim());
@@ -265,7 +270,13 @@ function mdBlocks(text, q) {
     if (lines.length === 1 && /^#{1,4}\s/.test(lines[0])) { out.push(h("h3", { class: "md-h" }, highlight(lines[0].replace(/^#+\s*/, ""), q))); continue; }
     if (lines.every((l) => /^\s*(- |\d{1,2}[.)] |[a-z][.)] )/.test(l))) {
       const numbered = lines.every((l) => /^\s*\d/.test(l));
-      out.push(h(numbered ? "ol" : "ul", { class: "md-list" }, lines.map((l) => h("li", {}, highlight(numbered ? l.replace(/^\s*\d{1,2}[.)]\s*/, "") : l.replace(/^\s*- /, ""), q)))));
+      out.push(h(numbered ? "ol" : "ul", { class: "md-list" }, lines.map((l) => {
+        const body = numbered ? l.replace(/^\s*\d{1,2}[.)]\s*/, "") : l.replace(/^\s*- /, "");
+        const toc = book && body.match(/^(.*) — p\. (\d{1,3})$/);  // contents entry: link the page
+        return h("li", { class: /^\s{2,}/.test(l) ? "sub" : "" }, toc
+          ? [highlight(toc[1], q), " ", h("a", { href: `#/rules/${pageKey({ book, page: toc[2] })}` }, `p. ${toc[2]}`)]
+          : highlight(body, q));
+      })));
       continue;
     }
     out.push(h("p", {}, highlight(lines.join(" ").replace(/^#+\s*/, ""), q)));
@@ -1029,7 +1040,7 @@ async function viewRules(currentKey, params) {
         h("div", { class: "spread small" },
           h("span", { class: "muted" }, `Official text${game().source ? ` (${game().source})` : ""}. Never changed by your house.`),
           hasPictures() && (game()?.pictureBooks || {})[p.book] ? h("a", { class: "btn small-btn", href: `#/books/${p.book}/${p.page}` }, "📖 Open this page in the Rulebooks") : null),
-        h("div", { class: "official md" }, p.text?.trim() ? mdBlocks(p.text, rulesUi.q) : h("p", { class: "muted" }, "(This page is pictures only. Open it in the Rulebooks.)"))),
+        h("div", { class: "official md" }, p.text?.trim() ? mdBlocks(p.text, rulesUi.q, p.book) : h("p", { class: "muted" }, "(This page is pictures only. Open it in the Rulebooks.)"))),
     ]);
   };
   let t;
@@ -1065,6 +1076,7 @@ function viewSets(setIdParam) {
   const setId = sets.some((s) => s.id === setIdParam) ? setIdParam : selectedSet();
   const set = sets.find((s) => s.id === setId);
   const isDefault = setId === defaultSetId();
+  const isAltDefault = !!setId && setId === altSetId();
   const eff = effectiveRules(setId);
   const admin = isHouseAdmin();
   const starters = game().starterRules || [];
@@ -1075,14 +1087,16 @@ function viewSets(setIdParam) {
     h("div", { class: "chips" }, sets.map((s) => h("a", { class: "chip" + (s.id === setId ? " on" : ""), href: `#/sets/${s.id}` }, setLabel(s)))),
     h("div", { class: "panel stack" },
       h("div", { class: "spread" },
-        h("div", {}, h("h2", {}, set.name), h("p", { class: "muted small" }, isDefault
+        h("div", {}, h("h2", {}, setLabel(set)), h("p", { class: "muted small" }, isAltDefault
+          ? `The original ${sourceName(altComp().id)} rules with ${house().name}'s house rules for them. Kept apart from Final Frontier: pick it when you open a game room to play with ${sourceName(altComp().id)}.`
+          : isDefault
           ? `The standard house rules for ${game().name} in ${house().name}. Every room uses these unless it picks a custom set.`
           : `A custom set: everything in Default, plus the rules below marked "${set.name}". It's live: pick it when you open a game room.${set.copiedFrom ? ` Copied from ${set.copiedFrom}.` : ""}`)),
         h("div", { class: "row" },
           admin ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}` }, "New house rule") : null,
           h("button", { onclick: () => copySetDialog(setId) }, "Copy set to another house"),
-          admin && !isDefault ? h("button", { onclick: () => renameSet(set) }, "Rename") : null,
-          admin && !isDefault ? h("button", { class: "danger", onclick: () => deleteSet(set) }, "Delete set") : null)),
+          admin && !isBuiltInSet(setId) ? h("button", { onclick: () => renameSet(set) }, "Rename") : null,
+          admin && !isBuiltInSet(setId) ? h("button", { class: "danger", onclick: () => deleteSet(set) }, "Delete set") : null)),
       isDefault && defaultEmpty && admin && starters.length ? h("div", { class: "notice row" },
         h("span", { class: "grow" }, `There are ${starters.length} suggested starter house rules for ${game().name}.`),
         h("button", { class: "house", onclick: addStarters }, "Add them to Default")) : null,
@@ -1293,7 +1307,7 @@ async function viewRule(id) {
       h("div", { class: "spread" }, h("h1", {}, r.title),
         h("div", { class: "row" },
           admin ? h("a", { class: "btn", href: `#/rule/${id}/edit` }, "Edit") : null,
-          admin && setId !== defaultSetId() && r.status !== "archived" ? h("button", { onclick: () => mergeIntoDefault({ id, ...r }) }, "Merge into Default") : null,
+          admin && !isBuiltInSet(setId) && rulesetBase(setId) === "official" && r.status !== "archived" ? h("button", { onclick: () => mergeIntoDefault({ id, ...r }) }, "Merge into Default") : null,
           h("button", { onclick: () => copyRuleDialog(r) }, "Copy to another house"),
           admin ? h("button", { onclick: () => setArchived(id, r, r.status !== "archived") }, r.status === "archived" ? "Restore" : "Archive") : null)),
       h("div", { class: "row" },
@@ -2724,7 +2738,7 @@ async function exportBackup(only = null) {
 function exportMarkdown() {
   const lines = [`# ${house().name}: ${game().name} house rules`, "", `Exported ${new Date().toLocaleDateString()}`, ""];
   for (const s of rulesetsForGame()) {
-    const list = s.id === defaultSetId() ? effectiveRules(s.id) : effectiveRules(s.id).filter((r) => r.origin === "own");
+    const list = isBuiltInSet(s.id) ? effectiveRules(s.id) : effectiveRules(s.id).filter((r) => r.origin === "own");
     if (!list.length) continue;
     lines.push(`# Set: ${s.name}${s.id === defaultSetId() ? "" : " (on top of Default)"}`, "");
     for (const r of list) {

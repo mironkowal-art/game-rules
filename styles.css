@@ -217,3 +217,4 @@ h2.inline { display: inline; }
 .official.md .md-list { margin: 0 0 .8rem 1.2rem; padding: 0; line-height: 1.5; }
 .official.md li { margin: .15rem 0; }
 .official.md { margin-top: .6rem; }
+.official.md li.sub { margin-left: 1.2rem; list-style: circle; }
