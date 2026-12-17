@@ -1069,7 +1069,6 @@ async function viewRules(currentKey, params) {
           searchBox.value = words; rulesUi.q = words; rulesUi.question = said; drawResults(); drawReader();
         })),
       chips,
-      (game()?.extraBooks || []).length && hasPictures() ? h("div", { class: "row small" }, (game().extraBooks || []).map((b) => h("a", { class: "btn small-btn", href: `#/books/${b.id}/1` }, `📖 ${b.title || b.short || b.id}`))) : null,
       hiddenCount ? h("label", { class: "row small muted" },
         h("input", { type: "checkbox", checked: rulesUi.showAll, onchange: (e) => { rulesUi.showAll = e.target.checked; route(); } }),
         h("span", {}, `Show ${hiddenCount} page(s) for add-ons not in use`)) : null,
