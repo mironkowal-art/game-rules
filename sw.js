@@ -1,7 +1,7 @@
 // Lets the app install on phones and open without a connection.
 // App files: network first (so updates arrive), cached copy when offline.
 // Firebase SDK files from gstatic: cached after the first load.
-const CACHE = "game-rules-v22";
+const CACHE = "game-rules-v23";
 const SHELL = ["./", "index.html", "app.js", "fb.js", "ai.js", "config.js", "styles.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png"];
 
 // Keep in step with the version in fb.js and ai.js.
@@ -22,7 +22,8 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET") return;
   if (url.origin === self.location.origin) {
-    e.respondWith(fetch(e.request).then((res) => {
+    // always ask GitHub for the newest version (the browser cache can otherwise keep an old app for up to 10 minutes)
+    e.respondWith(fetch(e.request, { cache: "no-cache" }).then((res) => {
       const copy = res.clone();
       caches.open(CACHE).then((c) => c.put(e.request, copy));
       return res;
