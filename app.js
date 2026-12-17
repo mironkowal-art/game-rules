@@ -1000,6 +1000,7 @@ async function viewRules(currentKey, params) {
         isGuest() && !activeRoom() ? null : h("button", { class: "primary", onclick: () => logDecisionDialog(null, [{ book: p.book, page: p.page }]) }, "Log a decision about this page"),
         AI_ENABLED ? h("a", { class: "btn", href: "#/ask" }, "Ask the AI") : null,
         isHouseAdmin() ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&refs=${encodeURIComponent(`${p.book} ${p.page}`)}` }, "Write a house rule") : null),
+      hasPictures() && (game()?.pictureBooks || {})[p.book] ? h("div", {}, h("a", { class: "btn small-btn", href: `#/books/${p.book}/${p.page}` }, "📖 Open this page in the Rulebooks")) : null,
       hasPictures() ? h("div", { class: "row toggle" },
         ["picture", "text"].map((v) => h("button", { class: "chip" + (rulesUi.view === v ? " on" : ""), onclick: () => { rulesUi.view = v; try { localStorage.setItem("pageView", v); } catch {} drawReader(); } }, v === "picture" ? "Original page" : "Text"))) : null,
       hasPictures() && rulesUi.view === "picture" && !rulesUi.q.trim()
@@ -2058,13 +2059,32 @@ ${index}`;
 
 // The whole rulebook (only the add-ons in use) goes to Gemini, so it can find every place a rule is mentioned.
 // If that is too big for the free allowance at the moment, it falls back to sending only the most likely pages.
-async function answerQuestion(question) {
+// Books from a "secondary" add-on (e.g. fan rules) only fill gaps: the AI gets the official books whole,
+// plus the secondary pages that look most relevant.
+const secondaryName = () => components().filter((c) => c.secondary).map((c) => c.name.replace(/\s*\(.*\)/, "")).join(" / ") || "fan rules";
+const secondaryIds = () => components().filter((c) => c.secondary).map((c) => c.id);
+const isSecondaryPage = (p) => { const ids = pageComponents(p); return ids.length > 0 && ids.every((id) => secondaryIds().includes(id)); };
+async function pickSecondary(model, question, any = false) {
+  const sec = state.pages.filter((p) => isSecondaryPage(p) && (any || pageInUse(p)));
+  if (!sec.length) return [];
+  const index = sec.map((p) => `${p.key} | ${p.headings.slice(0, 12).join("; ")}`).join("\n");
+  try {
+    const pick = await model.json(`Question about the board game "${game().name}": ${question}\nBelow is the index of a fan-made secondary rulebook. Pick up to 6 page ids that are most likely to help answer it. Reply as JSON: {"pages": ["id", ...]}\n\n${index}`);
+    const byKey = Object.fromEntries(sec.map((p) => [p.key, p]));
+    const got = (pick.pages || []).map((k) => byKey[k]).filter(Boolean).slice(0, 6);
+    return got.length || !any ? got : searchPages(question, "", {}, sec).slice(0, 4);
+  } catch { return any ? searchPages(question, "", {}, sec).slice(0, 4) : []; }
+}
+
+// sources: "auto" (secondary books only if the house uses them), "secondary" (also check them), "official" (never)
+async function answerQuestion(question, sources = "auto") {
   const model = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
   await loadPages();
-  const inUse = state.pages.filter((p) => pageInUse(p));
+  const inUse = state.pages.filter((p) => pageInUse(p) && !isSecondaryPage(p));
   const fullSize = inUse.reduce((n, p) => n + (p.text || "").length, 0);
+  const extra = sources === "official" ? [] : await pickSecondary(model, question, sources === "secondary");
   if (fullSize < 600000) {
-    try { return await answerFrom(model, question, inUse, true); }
+    try { const res = await answerFrom(model, question, [...inUse, ...extra], true); res.sources = extra.length ? "secondary" : "official"; return res; }
     catch (e) {
       if (!/quota|429|exhausted|too large|token/i.test(String(e?.message || e))) throw e;
       console.warn("Full rulebook too big right now, using selected pages", e);
@@ -2110,7 +2130,7 @@ async function answerFrom(model, question, chosen, whole) {
   const prompt = `You are the rules assistant for the board game "${game().name}" in the group "${house().name}".
 Answer the player's question using ONLY the material below. House rules override the official text; tonight's decisions override both for this game only.
 If the material doesn't settle the question, say so plainly and suggest what the group could decide. Never invent rules.
-IMPORTANT: these rulebooks are messy drafts. The same rule is often written in several places (general rules in the Core Rulebook, each faction's special rules in the Civilizations book, optional rules, NPC and Borg rules), sometimes differently. Never answer from the first mention you find. Search ALL the material below for every mention of the topic (the faction, the action, the add-on) before answering.
+${chosen.some((p) => isSecondaryPage(p)) ? `SECONDARY SOURCE: pages marked (${components().filter((c) => c.secondary).map((c) => c.name).join(", ")}) are fan-made rules. The official rulebooks always come first. Use the secondary pages only to clarify or fill a gap the official books leave, and say clearly when part of the answer comes from them.\n` : ""}IMPORTANT: these rulebooks are messy drafts. The same rule is often written in several places (general rules in the Core Rulebook, each faction's special rules in the Civilizations book, optional rules, NPC and Borg rules), sometimes differently. Never answer from the first mention you find. Search ALL the material below for every mention of the topic (the faction, the action, the add-on) before answering.
 A faction's or add-on's own special rule is more specific than a general rule and takes priority over it. If two official pages disagree, say so, name both pages, and say which one applies (house rules settle it if they cover it). Always mention exceptions (for example from the Borg or another add-on) when they exist.
 Check the house rules and the known differences first: if one covers the question, base the answer on it and list it in houseRulesUsed.
 ${components().length ? `This group plays with: base game${componentNames(activeComponentIds()).length ? `, ${componentNames(activeComponentIds()).join(", ")}` : ""}. Factions in play: ${civsInUse().join(", ")}. Ignore rules that only matter for factions or add-ons not listed, unless the question asks about them.` : ""}
@@ -2144,11 +2164,12 @@ Reply with JSON only:
 {"answer": "your answer",
  "pages": ["page ids you relied on"],
  "houseRulesUsed": ["titles of house rules you relied on"],
+ "notFound": true or false (true if the material above doesn't answer the question at all),
  "unclear": true or false (true if the rules don't clearly settle it),
  "suggestedRuling": "if unclear: one sentence the group could adopt as a ruling; otherwise empty"}`;
   const out = await model.json(prompt);
   const refs = (Array.isArray(out.pages) ? out.pages : []).map((k) => byKey[String(k).replace(/[[\]]/g, "")]).filter(Boolean).map((p) => ({ book: p.book, page: p.page }));
-  return { answer: String(out.answer || "").trim() || "(No answer.)", refs, houseRulesUsed: out.houseRulesUsed || [], unclear: !!out.unclear, suggestedRuling: String(out.suggestedRuling || "").trim(), read: chosen.map((p) => ({ book: p.book, page: p.page })) };
+  return { answer: String(out.answer || "").trim() || "(No answer.)", refs, houseRulesUsed: out.houseRulesUsed || [], unclear: !!out.unclear, notFound: !!out.notFound, suggestedRuling: String(out.suggestedRuling || "").trim(), read: chosen.map((p) => ({ book: p.book, page: p.page })) };
 }
 
 // Shows "[core-28]" style references as links to the page.
@@ -2184,20 +2205,27 @@ function viewAsk() {
       h("div", { class: "pre" }, t.pending ? "Reading the rules…" : linkify(t.text)),
       t.refs?.length ? h("div", { class: "small" }, "Pages: ", refLinks(t.refs)) : null,
       t.houseRulesUsed?.length ? h("div", { class: "small" }, "House rules used: ", t.houseRulesUsed.join(", ")) : null,
+      !t.pending && !t.error && secondaryIds().length ? h("div", { class: "small muted" }, "Source: ",
+        (t.refs || []).some((r) => isSecondaryPage({ book: r.book, page: r.page })) ? `official rules + ${secondaryName()} (fan rules, secondary)` : "official rules") : null,
+      !t.pending && !t.error && secondaryIds().length && t.sources !== "secondary" && (t.unclear || t.notFound)
+        ? h("div", { class: "notice small" }, `The official rules don't settle this. Should I check the ${secondaryName()}?`) : null,
       t.unclear ? h("div", { class: "notice small" }, "The rules don't clearly settle this.", t.suggestedRuling ? [h("br"), h("strong", {}, "Possible ruling: "), t.suggestedRuling] : null) : null,
       !t.pending && !t.error ? h("div", { class: "row" },
         (activeRoom() || !isGuest()) ? h("button", { class: "small-btn", onclick: () => logDecisionDialog(null, t.refs || [], t.suggestedRuling || `${t.question}\n→ ${t.text}`) }, "Log as a decision") : null,
+        secondaryIds().length && t.sources !== "secondary" ? h("button", { class: "small-btn" + (t.unclear || t.notFound ? " primary" : ""), onclick: () => ask(t.question, "secondary") }, `Check the ${secondaryName()} too`) : null,
+        secondaryIds().length && t.sources === "secondary" ? h("button", { class: "small-btn", onclick: () => ask(t.question, "official") }, "Official rules only") : null,
         !isGuest() && isHouseAdmin() ? h("button", { class: "small-btn", onclick: () => viewRuleEdit(null, {
           title: (t.suggestedRuling || t.question).slice(0, 80), body: t.suggestedRuling || t.text, refs: t.refs || [], tags: [], rulesetId: selectedSet(), back: "#/ask",
         }) }, "Draft a house rule") : null) : null);
-  const ask = async () => {
-    const q = input.value.trim();
+  const ask = async (again, sources) => {
+    const q = typeof again === "string" ? again : input.value.trim();
     if (!q) return;
-    input.value = ""; send.disabled = true;
-    turns.push({ role: "user", text: q });
+    if (typeof again !== "string") input.value = "";
+    send.disabled = true;
+    turns.push({ role: "user", text: sources === "secondary" ? `${q}\n(also check the ${secondaryName()})` : sources === "official" ? `${q}\n(official rules only)` : q });
     const reply = { role: "ai", pending: true, question: q };
     turns.push(reply); drawLog();
-    try { Object.assign(reply, await answerQuestion(q), { pending: false }); reply.text = reply.answer; }
+    try { Object.assign(reply, await answerQuestion(q, sources || "auto"), { pending: false }); reply.text = reply.answer; }
     catch (e) {
       console.error(e);
       const quota = /quota|429|exhausted/i.test(String(e?.message || e));
@@ -2205,7 +2233,7 @@ function viewAsk() {
     }
     send.disabled = false; drawLog(); input.focus();
   };
-  send.addEventListener("click", ask);
+  send.addEventListener("click", () => ask());
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } });
   drawLog();
   let prefill = "";
@@ -2410,12 +2438,16 @@ async function importPictures(data, progress) {
     progress(`Saving pictures ${i + 1}–${Math.min(i + 12, imgs.length)} of ${imgs.length}…`);
     await batch.commit();
   }
-  const perBook = {};
+  const prevGame = state.games.find((x) => x.id === gid) || {};
+  const perBook = { ...(prevGame.pictureBooks || {}) };
+  for (const b of new Set(imgs.map((im) => im.book))) delete perBook[b];
   imgs.forEach((im) => {
     const r = (perBook[im.book] ||= { first: im.page, last: im.page, count: 0 });
     r.first = Math.min(r.first, im.page); r.last = Math.max(r.last, im.page); r.count++;
   });
-  await updateDoc(doc(db, "games", gid), { pictureCount: imgs.length, pictureBooks: perBook, extraBooks: data.books || [] });
+  const extra = [...(prevGame.extraBooks || []).filter((b) => !(data.books || []).some((x) => x.id === b.id)), ...(data.books || [])];
+  const count = Object.values(perBook).reduce((n, r) => n + (r.count || 0), 0);
+  await updateDoc(doc(db, "games", gid), { pictureCount: count, pictureBooks: perBook, extraBooks: extra });
   pictureCache.clear();
   progress(`Done: ${imgs.length} page pictures saved for ${g.name}. They're in the Rulebooks tab and under "Original page" in Rules.`);
   toast("Pictures imported.");
