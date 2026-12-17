@@ -71,11 +71,12 @@ function pageComponents(p) {
 }
 function pageInUse(p, active = activeComponentIds()) {
   const comps = pageComponents(p);
+  if (comps.length && comps.every((id) => compById(id)?.secondary)) return true;
   return !comps.length || comps.some((id) => active.includes(id));
 }
 function civsInUse(ids = activeComponentIds()) {
   if (!components().length) return game()?.civs || [];
-  return components().filter((c) => ids.includes(c.id)).flatMap((c) => c.civs || []);
+  return components().filter((c) => (c.secondary ? coreSource() === c.id : ids.includes(c.id))).flatMap((c) => c.civs || []);
 }
 function victoryOptions(ids = activeComponentIds()) {
   return (game()?.victoryTypes || []).map((v) => (typeof v === "string" ? { name: v } : v))
@@ -94,7 +95,7 @@ function withNpcs(players, ids) {
 }
 const componentNames = (ids) => components().filter((c) => ids.includes(c.id) && !c.base).map((c) => c.name);
 function componentChecklist(selected, { disabled = false, only = null } = {}) {
-  const boxes = components().filter((c) => !only || only.includes(c.id)).map((c) => ({
+  const boxes = components().filter((c) => !c.secondary && (!only || only.includes(c.id))).map((c) => ({
     c, box: h("input", { type: "checkbox", checked: c.base || selected.includes(c.id), disabled: disabled || c.base }),
   }));
   const el = h("div", { class: "check-grid" }, boxes.map(({ c, box }) => h("label", { class: "row" }, box, h("span", {}, c.name))));
@@ -801,6 +802,15 @@ function viewHouseSettings() {
             updateDoc(doc(db, "houses", hs.id), { [`members.${id}`]: deleteField(), memberUids: arrayRemove(id) }).catch(fail);
           } }, "Remove") : null));
       })))),
+    game() && altComp() ? (() => {
+      const sel = h("select", { disabled: !admin, onchange: () => updateDoc(doc(db, "houses", hs.id), { [`coreSource.${state.gameId}`]: sel.value }).then(() => toast("Saved.")).catch(fail) },
+        sourceList().map((x) => h("option", { value: x.id }, x.name)));
+      sel.value = coreSource(hs);
+      return h("div", { class: "panel stack" },
+        h("h2", {}, `${game().name}: our core rules`),
+        h("p", { class: "small muted" }, "The AI answers from these rulebooks only. When they don't settle a question, it offers to look in the other rulebooks, and tells you that answer isn't from your core rules. The two are never mixed in one answer."),
+        sel);
+    })() : null,
     game() && components().length ? (() => {
       const list = componentChecklist(houseOwnedIds(hs), { disabled: !admin });
       return h("div", { class: "panel stack" },
@@ -2038,8 +2048,8 @@ function chatTurns() {
 }
 
 // Step 1: the AI picks the pages to read from a list of page headings (works for questions in any language).
-async function pickPages(model, question, history) {
-  const index = state.pages.filter((p) => pageInUse(p)).map((p) => {
+async function pickPages(model, question, history, source = coreSource()) {
+  const index = pagesOfSource(source).map((p) => {
     const comps = pageComponents(p).map((id) => compById(id)?.name).filter(Boolean);
     return `${p.key} | ${bookById(p.book)?.short || p.book} p.${p.page}${comps.length && !(comps.length === 1 && compById(pageComponents(p)[0])?.base) ? ` (${comps.join(" / ")})` : ""} | ${p.headings.slice(0, 20).join("; ")}`;
   }).join("\n");
@@ -2061,42 +2071,43 @@ ${index}`;
 // If that is too big for the free allowance at the moment, it falls back to sending only the most likely pages.
 // Books from a "secondary" add-on (e.g. fan rules) only fill gaps: the AI gets the official books whole,
 // plus the secondary pages that look most relevant.
-const secondaryName = () => components().filter((c) => c.secondary).map((c) => c.name.replace(/\s*\(.*\)/, "")).join(" / ") || "fan rules";
-const secondaryIds = () => components().filter((c) => c.secondary).map((c) => c.id);
-const isSecondaryPage = (p) => { const ids = pageComponents(p); return ids.length > 0 && ids.every((id) => secondaryIds().includes(id)); };
-async function pickSecondary(model, question, any = false) {
-  const sec = state.pages.filter((p) => isSecondaryPage(p) && (any || pageInUse(p)));
-  if (!sec.length) return [];
-  const index = sec.map((p) => `${p.key} | ${p.headings.slice(0, 12).join("; ")}`).join("\n");
-  try {
-    const pick = await model.json(`Question about the board game "${game().name}": ${question}\nBelow is the index of a fan-made secondary rulebook. Pick up to 6 page ids that are most likely to help answer it. Reply as JSON: {"pages": ["id", ...]}\n\n${index}`);
-    const byKey = Object.fromEntries(sec.map((p) => [p.key, p]));
-    const got = (pick.pages || []).map((k) => byKey[k]).filter(Boolean).slice(0, 6);
-    return got.length || !any ? got : searchPages(question, "", {}, sec).slice(0, 4);
-  } catch { return any ? searchPages(question, "", {}, sec).slice(0, 4) : []; }
-}
+/* Rule sources: a game can have an alternative rulebook set (e.g. the fan-made UCR next to the official books).
+   Each house picks its core source per game. The AI answers from the core source only; if that doesn't settle it,
+   it offers to look in the other source, and answers from that one alone, so the two are never mixed. */
+const altComp = () => components().find((c) => c.secondary) || null;
+const altIds = () => components().filter((c) => c.secondary).map((c) => c.id);
+const isAltPage = (p) => { const ids = pageComponents(p); return ids.length > 0 && ids.every((id) => altIds().includes(id)); };
+const sourceList = () => altComp() ? [
+  { id: "official", name: game()?.officialName || "Official rules" },
+  { id: altComp().id, name: altComp().name.replace(/\s*\(.*\)/, "") }] : [{ id: "official", name: "Official rules" }];
+const coreSource = (hs = house()) => { const v = hs?.coreSource?.[state.gameId]; return sourceList().some((x) => x.id === v) ? v : "official"; };
+const otherSource = () => sourceList().find((x) => x.id !== coreSource())?.id || null;
+const sourceName = (id) => sourceList().find((x) => x.id === id)?.name || id;
+const pagesOfSource = (id) => state.pages.filter((p) => (id === "official" ? !isAltPage(p) && pageInUse(p) : isAltPage(p)));
 
-// sources: "auto" (secondary books only if the house uses them), "secondary" (also check them), "official" (never)
-async function answerQuestion(question, sources = "auto") {
+// source: which rulebooks to answer from ("official" or the alternative's id); default = the house's core source
+async function answerQuestion(question, source = coreSource()) {
   const model = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
   await loadPages();
-  const inUse = state.pages.filter((p) => pageInUse(p) && !isSecondaryPage(p));
-  const fullSize = inUse.reduce((n, p) => n + (p.text || "").length, 0);
-  const extra = sources === "official" ? [] : await pickSecondary(model, question, sources === "secondary");
-  if (fullSize < 600000) {
-    try { const res = await answerFrom(model, question, [...inUse, ...extra], true); res.sources = extra.length ? "secondary" : "official"; return res; }
+  const pool = pagesOfSource(source);
+  const fullSize = pool.reduce((n, p) => n + (p.text || "").length, 0);
+  let res = null;
+  if (fullSize < 650000) {
+    try { res = await answerFrom(model, question, pool, true, source); }
     catch (e) {
       if (!/quota|429|exhausted|too large|token/i.test(String(e?.message || e))) throw e;
       console.warn("Full rulebook too big right now, using selected pages", e);
     }
   }
-  return answerSelected(model, question);
+  if (!res) res = await answerSelected(model, question, source);
+  res.source = source;
+  return res;
 }
 
-async function answerSelected(model, question) {
+async function answerSelected(model, question, source = coreSource()) {
   const turns = chatTurns();
   const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
-  const pick = await pickPages(model, question, history);
+  const pick = await pickPages(model, question, history, source);
   const byKey = Object.fromEntries(state.pages.map((p) => [p.key, p]));
   const chosen = [];
   for (const k of pick.pages) if (byKey[k] && !chosen.includes(byKey[k])) chosen.push(byKey[k]);
@@ -2109,28 +2120,31 @@ async function answerSelected(model, question) {
   for (const x of [...rules.filter((r) => relevant(`${r.title} ${r.body}`)), ...notes.filter((n) => relevant(`${n.title} ${n.text}`))]) {
     for (const ref of x.refs || []) { const pg = byKey[pageKey(ref)]; if (pg && !chosen.includes(pg) && chosen.length < 10) chosen.push(pg); }
   }
-  for (const p of searchPages(pick.keywords.join(" "), "", rulesByPage(setId), state.pages.filter((x) => pageInUse(x))).slice(0, 8)) {
+  for (const p of searchPages(pick.keywords.join(" "), "", rulesByPage(setId), pagesOfSource(source)).slice(0, 8)) {
     if (chosen.length >= 10) break;
     if (!chosen.includes(p)) chosen.push(p);
   }
-  return answerFrom(model, question, chosen, false);
+  return answerFrom(model, question, chosen, false, source);
 }
 
-async function answerFrom(model, question, chosen, whole) {
+async function answerFrom(model, question, chosen, whole, source = coreSource()) {
   const turns = chatTurns();
   const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
   const byKey = Object.fromEntries(state.pages.map((p) => [p.key, p]));
   const setId = selectedSet();
   const rules = effectiveRules(setId);
-  const notes = (game()?.notes || []).filter((n) => !n.component || activeComponentIds().includes(n.component));
+  const forSource = (x) => (source === "official" ? !(x.component && compById(x.component)?.secondary) : x.component === source);
+  const notes = (game()?.notes || []).filter((n) => forSource(n) && (!n.component || compById(n.component)?.secondary || activeComponentIds().includes(n.component)));
   const decisions = state.activeDecisions.filter((d) => !["dismissed", "house"].includes(d.status));
   let votes = {};
   try { (await getDocs(hcol("votes"))).docs.forEach((d) => { votes[d.id] = d.data(); }); } catch { /* ignore */ }
-  const openQs = openQuestions().filter((q) => !votes[voteId(q)]?.decided);
+  const openQs = source === "official" ? openQuestions().filter((q) => !votes[voteId(q)]?.decided) : [];
   const prompt = `You are the rules assistant for the board game "${game().name}" in the group "${house().name}".
 Answer the player's question using ONLY the material below. House rules override the official text; tonight's decisions override both for this game only.
 If the material doesn't settle the question, say so plainly and suggest what the group could decide. Never invent rules.
-${chosen.some((p) => isSecondaryPage(p)) ? `SECONDARY SOURCE: pages marked (${components().filter((c) => c.secondary).map((c) => c.name).join(", ")}) are fan-made rules. The official rulebooks always come first. Use the secondary pages only to clarify or fill a gap the official books leave, and say clearly when part of the answer comes from them.\n` : ""}IMPORTANT: these rulebooks are messy drafts. The same rule is often written in several places (general rules in the Core Rulebook, each faction's special rules in the Civilizations book, optional rules, NPC and Borg rules), sometimes differently. Never answer from the first mention you find. Search ALL the material below for every mention of the topic (the faction, the action, the add-on) before answering.
+${altComp() ? (source === coreSource()
+  ? `RULE SOURCE: answer only from ${sourceName(source)}, the group's core rules (the pages below). Don't use outside knowledge of other rule versions. If these pages don't settle the question, set notFound or unclear to true; the group can then ask you to check ${sourceName(otherSource())}.\n`
+  : `RULE SOURCE: the group's core rules are ${sourceName(coreSource())}, but they didn't settle this, so the group asked you to look in ${sourceName(source)} instead. Answer only from the ${sourceName(source)} pages below, and start the answer by saying it comes from ${sourceName(source)}, not from their core rules.\n`) : ""}IMPORTANT: these rulebooks are messy drafts. The same rule is often written in several places (general rules in the Core Rulebook, each faction's special rules in the Civilizations book, optional rules, NPC and Borg rules), sometimes differently. Never answer from the first mention you find. Search ALL the material below for every mention of the topic (the faction, the action, the add-on) before answering.
 A faction's or add-on's own special rule is more specific than a general rule and takes priority over it. If two official pages disagree, say so, name both pages, and say which one applies (house rules settle it if they cover it). Always mention exceptions (for example from the Borg or another add-on) when they exist.
 Check the house rules and the known differences first: if one covers the question, base the answer on it and list it in houseRulesUsed.
 ${components().length ? `This group plays with: base game${componentNames(activeComponentIds()).length ? `, ${componentNames(activeComponentIds()).join(", ")}` : ""}. Factions in play: ${civsInUse().join(", ")}. Ignore rules that only matter for factions or add-ons not listed, unless the question asks about them.` : ""}
@@ -2205,15 +2219,14 @@ function viewAsk() {
       h("div", { class: "pre" }, t.pending ? "Reading the rules…" : linkify(t.text)),
       t.refs?.length ? h("div", { class: "small" }, "Pages: ", refLinks(t.refs)) : null,
       t.houseRulesUsed?.length ? h("div", { class: "small" }, "House rules used: ", t.houseRulesUsed.join(", ")) : null,
-      !t.pending && !t.error && secondaryIds().length ? h("div", { class: "small muted" }, "Source: ",
-        (t.refs || []).some((r) => isSecondaryPage({ book: r.book, page: r.page })) ? `official rules + ${secondaryName()} (fan rules, secondary)` : "official rules") : null,
-      !t.pending && !t.error && secondaryIds().length && t.sources !== "secondary" && (t.unclear || t.notFound)
-        ? h("div", { class: "notice small" }, `The official rules don't settle this. Should I check the ${secondaryName()}?`) : null,
+      !t.pending && !t.error && altComp() ? h("div", { class: "small " + (t.source === coreSource() ? "muted" : "warn") }, "Source: ",
+        t.source === coreSource() ? `${sourceName(t.source)} (your core rules)` : `${sourceName(t.source)}, NOT your core rules (${sourceName(coreSource())})`) : null,
+      !t.pending && !t.error && altComp() && t.source === coreSource() && (t.unclear || t.notFound)
+        ? h("div", { class: "notice small" }, `${sourceName(coreSource())} doesn't settle this. Should I look in ${sourceName(otherSource())}? It won't be mixed with your core rules.`) : null,
       t.unclear ? h("div", { class: "notice small" }, "The rules don't clearly settle this.", t.suggestedRuling ? [h("br"), h("strong", {}, "Possible ruling: "), t.suggestedRuling] : null) : null,
       !t.pending && !t.error ? h("div", { class: "row" },
         (activeRoom() || !isGuest()) ? h("button", { class: "small-btn", onclick: () => logDecisionDialog(null, t.refs || [], t.suggestedRuling || `${t.question}\n→ ${t.text}`) }, "Log as a decision") : null,
-        secondaryIds().length && t.sources !== "secondary" ? h("button", { class: "small-btn" + (t.unclear || t.notFound ? " primary" : ""), onclick: () => ask(t.question, "secondary") }, `Check the ${secondaryName()} too`) : null,
-        secondaryIds().length && t.sources === "secondary" ? h("button", { class: "small-btn", onclick: () => ask(t.question, "official") }, "Official rules only") : null,
+        altComp() && t.source === coreSource() ? h("button", { class: "small-btn" + (t.unclear || t.notFound ? " primary" : ""), onclick: () => ask(t.question, otherSource()) }, `Look in ${sourceName(otherSource())}`) : null,
         !isGuest() && isHouseAdmin() ? h("button", { class: "small-btn", onclick: () => viewRuleEdit(null, {
           title: (t.suggestedRuling || t.question).slice(0, 80), body: t.suggestedRuling || t.text, refs: t.refs || [], tags: [], rulesetId: selectedSet(), back: "#/ask",
         }) }, "Draft a house rule") : null) : null);
@@ -2222,10 +2235,10 @@ function viewAsk() {
     if (!q) return;
     if (typeof again !== "string") input.value = "";
     send.disabled = true;
-    turns.push({ role: "user", text: sources === "secondary" ? `${q}\n(also check the ${secondaryName()})` : sources === "official" ? `${q}\n(official rules only)` : q });
+    turns.push({ role: "user", text: sources && sources !== coreSource() ? `${q}\n(look in ${sourceName(sources)})` : q });
     const reply = { role: "ai", pending: true, question: q };
     turns.push(reply); drawLog();
-    try { Object.assign(reply, await answerQuestion(q, sources || "auto"), { pending: false }); reply.text = reply.answer; }
+    try { Object.assign(reply, await answerQuestion(q, sources || coreSource()), { pending: false }); reply.text = reply.answer; }
     catch (e) {
       console.error(e);
       const quota = /quota|429|exhausted/i.test(String(e?.message || e));
@@ -2500,6 +2513,7 @@ async function importRules(data, progress) {
     name: g.name, short: g.short || g.name, books: g.books || [], civs: g.civs || [], victoryTypes: g.victoryTypes || [],
     components: g.components || [],
     toc: g.toc || [],
+    officialName: g.officialName || "",
     setup: g.setup || null,
     colors: g.colors || [],
     playerCount: g.playerCount || null,
