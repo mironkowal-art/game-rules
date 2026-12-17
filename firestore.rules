@@ -1,0 +1,238 @@
+rules_version = '2';
+
+// Security rules for the Game Rules app (houses, rule sets, game rooms, guests).
+// The owner (below) is the app admin, who imports games and approves accounts that
+// didn't come through a house invite link (invite links approve people automatically).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function ownerEmail() { return 'miron.kowal@gmail.com'; }
+
+    function signedIn() { return request.auth != null; }
+    function isAnonymous() { return signedIn() && request.auth.token.firebase.sign_in_provider == 'anonymous'; }
+    function profilePath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function profile() { return get(profilePath()).data; }
+    function hasProfile() { return signedIn() && exists(profilePath()); }
+    function myRole() { return hasProfile() ? profile().role : 'none'; }
+    function approved() { return myRole() in ['member', 'admin']; }
+    function isAppAdmin() { return myRole() == 'admin'; }
+    function onlyChanged(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function shortText(v, max) { return v is string && v.size() <= max; }
+
+    function houseData(hid) { return get(/databases/$(database)/documents/houses/$(hid)).data; }
+    function inHouse(hid) { return approved() && request.auth.uid in houseData(hid).memberUids; }
+    function houseAdmin(hid) { return inHouse(hid) && (houseData(hid).members[request.auth.uid].role == 'admin' || houseData(hid).createdBy == request.auth.uid || isAppAdmin()); }
+
+    // A guest can see the one house whose game room let them in.
+    function guestOf(hid) {
+      return myRole() == 'guest' && profile().guestHouse == hid
+        && request.auth.uid in get(/databases/$(database)/documents/houses/$(hid)/rooms/$(profile().guestRoom)).data.guests;
+    }
+    function canReadHouse(hid) { return inHouse(hid) || guestOf(hid); }
+
+    // A valid house invite (house id + its current invite code) approves a new account.
+    function validInvite(d) {
+      return d.viaHouse is string && d.viaCode is string
+        && get(/databases/$(database)/documents/houses/$(d.viaHouse)).data.inviteCode == d.viaCode;
+    }
+
+    // ---------------------------------------------------------------- accounts
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || approved());
+
+      allow create: if signedIn() && request.auth.uid == uid && (
+          // people with an email account
+          (!isAnonymous()
+            && request.resource.data.keys().hasOnly(['email', 'name', 'role', 'createdAt', 'viaHouse', 'viaCode'])
+            && request.resource.data.email == request.auth.token.email
+            && shortText(request.resource.data.name, 60)
+            && (request.resource.data.role == 'pending'
+                || (request.resource.data.role == 'member' && validInvite(request.resource.data))
+                || (request.resource.data.role == 'admin' && request.auth.token.email == ownerEmail())))
+          // guests from a game room link
+          || (isAnonymous()
+            && request.resource.data.keys().hasOnly(['name', 'role', 'guestHouse', 'guestRoom', 'createdAt'])
+            && request.resource.data.role == 'guest'
+            && shortText(request.resource.data.name, 40)));
+
+      allow update: if
+          // the app admin approves or blocks accounts (never the owner's, never guests)
+          (isAppAdmin() && request.auth.uid != uid && resource.data.role != 'guest'
+            && resource.data.email != ownerEmail() && onlyChanged(['role'])
+            && request.resource.data.role in ['pending', 'member', 'admin', 'blocked'])
+          // someone waiting for approval opens a valid house invite link
+          || (signedIn() && !isAnonymous() && request.auth.uid == uid && resource.data.role == 'pending'
+            && request.resource.data.role == 'member' && onlyChanged(['role', 'viaHouse', 'viaCode'])
+            && validInvite(request.resource.data))
+          // anyone can change their own name
+          || (signedIn() && request.auth.uid == uid && onlyChanged(['name']) && shortText(request.resource.data.name, 60))
+          // a guest who opens another game's guest link
+          || (isAnonymous() && request.auth.uid == uid && resource.data.role == 'guest'
+            && request.resource.data.role == 'guest' && onlyChanged(['name', 'guestHouse', 'guestRoom', 'createdAt'])
+            && shortText(request.resource.data.name, 40));
+      allow delete: if false;
+    }
+
+    // faction pictures (avatars) per game
+    match /avatars/{aid} {
+      allow read: if approved() || myRole() == 'guest';
+      allow write: if isAppAdmin();
+    }
+
+    // pictures of the original rulebook pages
+    match /pagePictures/{pid} {
+      allow read: if approved() || myRole() == 'guest';
+      allow write: if isAppAdmin();
+    }
+
+    // ------------------------------------------------- games and official text
+    match /games/{gameId} {
+      allow read: if approved() || myRole() == 'guest';
+      allow write: if isAppAdmin();
+    }
+    match /rulePages/{pageId} {
+      allow read: if approved() || myRole() == 'guest';
+      allow write: if isAppAdmin();
+    }
+
+    // ------------------------------------------------------------------ houses
+    match /houses/{hid} {
+      allow get: if canReadHouse(hid);
+      allow list: if approved() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if approved()
+        && request.resource.data.memberUids == [request.auth.uid]
+        && request.resource.data.members.keys().hasOnly([request.auth.uid])
+        && request.resource.data.members[request.auth.uid].role == 'admin'
+        && shortText(request.resource.data.name, 60);
+
+      allow update: if
+          // house admins manage name, invite link, members and roles
+          (houseAdmin(hid) && request.resource.data.createdBy == resource.data.createdBy)
+          // an approved person joins with the current invite code
+          || (approved() && !(request.auth.uid in resource.data.memberUids)
+            && onlyChanged(['members', 'memberUids', 'lastJoinCode'])
+            && request.resource.data.lastJoinCode == resource.data.inviteCode
+            && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid])
+            && request.resource.data.members[request.auth.uid].role == 'member'
+            && !(request.auth.uid in resource.data.members)
+            && request.resource.data.memberUids.removeAll(resource.data.memberUids).hasOnly([request.auth.uid])
+            && request.resource.data.memberUids.hasAll(resource.data.memberUids))
+          // a member leaves
+          || (inHouse(hid) && onlyChanged(['members', 'memberUids'])
+            && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid])
+            && !(request.auth.uid in request.resource.data.members)
+            && !(request.auth.uid in request.resource.data.memberUids)
+            && resource.data.memberUids.removeAll(request.resource.data.memberUids).hasOnly([request.auth.uid]));
+
+      allow delete: if houseAdmin(hid);
+
+      // Rule sets and house rules: members read, house admins write. History is append-only.
+      match /rulesets/{setId} {
+        allow read: if canReadHouse(hid);
+        allow write: if houseAdmin(hid);
+      }
+      match /houseRules/{ruleId} {
+        allow read: if canReadHouse(hid);
+        allow write: if houseAdmin(hid);
+        match /history/{versionId} {
+          allow read: if canReadHouse(hid);
+          allow create, delete: if houseAdmin(hid);
+          allow update: if false;
+        }
+      }
+
+      // Player names for the win table.
+      match /players/{playerId} {
+        allow read: if inHouse(hid);
+        allow create: if inHouse(hid) && shortText(request.resource.data.name, 60)
+          && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid || houseAdmin(hid));
+        allow update: if houseAdmin(hid)
+          || (inHouse(hid) && onlyChanged(['uid']) && !('uid' in resource.data) && request.resource.data.uid == request.auth.uid);
+        allow delete: if houseAdmin(hid);
+      }
+
+      // Votes on rulebook questions: everyone in the house sets only their own vote; house admins decide.
+      match /votes/{vid} {
+        allow read: if inHouse(hid);
+        allow create: if inHouse(hid) && request.resource.data.votes.keys().hasOnly([request.auth.uid])
+          && !('decided' in request.resource.data);
+        allow update: if houseAdmin(hid)
+          || (inHouse(hid) && !('decided' in resource.data)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes'])
+              && request.resource.data.votes.diff(resource.data.votes).affectedKeys().hasOnly([request.auth.uid]));
+        allow delete: if houseAdmin(hid);
+      }
+
+      // Game rooms.
+      match /rooms/{roomId} {
+        function room() { return get(/databases/$(database)/documents/houses/$(hid)/rooms/$(roomId)).data; }
+        function runs(r) {
+          return r.status == 'live' && (r.hostUid == request.auth.uid
+            || request.auth.uid in r.participants || request.auth.uid in r.get('guests', []));
+        }
+
+        allow read: if canReadHouse(hid) || (myRole() == 'guest' && request.auth.uid in resource.data.get('guests', []));
+
+        allow create: if inHouse(hid)
+          && request.resource.data.hostUid == request.auth.uid
+          && request.resource.data.status == 'live'
+          && request.resource.data.participants == []
+          && request.resource.data.guests == [];
+
+        allow update: if request.resource.data.get('hostUid', '') == resource.data.get('hostUid', '')
+          && request.resource.data.get('game', '') == resource.data.get('game', '')
+          && (
+            houseAdmin(hid)
+            // host or joined members run a live room (players, notes, guest link, ending the game)
+            || (inHouse(hid) && runs(resource.data) && request.resource.data.status in ['live', 'ended']
+                && request.resource.data.participants.hasAll(resource.data.participants)
+                && request.resource.data.get('guests', []).hasAll(resource.data.get('guests', [])))
+            // a house member joins a live room
+            || (inHouse(hid) && resource.data.status == 'live' && onlyChanged(['participants', 'players'])
+                && request.resource.data.participants.hasAll(resource.data.participants)
+                && request.resource.data.participants.removeAll(resource.data.participants).hasOnly([request.auth.uid]))
+            // a guest joins a live room with the current guest code, adding only themselves
+            || (myRole() == 'guest' && profile().guestHouse == hid && profile().guestRoom == roomId
+                && resource.data.status == 'live'
+                && onlyChanged(['guests', 'players', 'lastGuestCode'])
+                && request.resource.data.lastGuestCode == resource.data.guestCode
+                && request.resource.data.guests.hasAll(resource.data.get('guests', []))
+                && request.resource.data.guests.removeAll(resource.data.get('guests', [])).hasOnly([request.auth.uid])
+                && request.resource.data.players.hasAll(resource.data.players)
+                && request.resource.data.players.size() <= resource.data.players.size() + 1)
+          );
+
+        allow delete: if houseAdmin(hid);
+
+        // photos of the board or screenshots, kept as small JPEGs
+        match /photos/{photoId} {
+          allow read: if canReadHouse(hid) || (myRole() == 'guest' && request.auth.uid in room().get('guests', []));
+          allow create: if (inHouse(hid) || (guestOf(hid) && runs(room())))
+            && request.resource.data.createdBy == request.auth.uid
+            && request.resource.data.keys().hasOnly(['data', 'createdBy', 'createdByName', 'createdAt'])
+            && request.resource.data.data is string && request.resource.data.data.size() < 900000;
+          allow delete: if houseAdmin(hid) || resource.data.createdBy == request.auth.uid;
+        }
+
+        match /decisions/{decisionId} {
+          allow read: if canReadHouse(hid);
+          allow create: if houseAdmin(hid)
+            || ((inHouse(hid) || guestOf(hid)) && runs(room())
+                && request.resource.data.createdBy == request.auth.uid
+                && request.resource.data.status in ['game', 'later', 'requested']
+                && shortText(request.resource.data.text, 4000));
+          allow update: if houseAdmin(hid)
+            || (inHouse(hid) && runs(room())
+                && resource.data.status in ['game', 'later', 'requested']
+                && request.resource.data.status in ['game', 'later', 'requested']
+                && onlyChanged(['text', 'refs', 'status', 'raisedBy']));
+          allow delete: if houseAdmin(hid)
+            || (inHouse(hid) && runs(room()) && resource.data.status != 'house')
+            || (guestOf(hid) && resource.data.createdBy == request.auth.uid && resource.data.status != 'house' && runs(room()));
+        }
+      }
+    }
+  }
+}
