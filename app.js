@@ -256,6 +256,22 @@ function snippet(text, q, len = 140) {
   const start = Math.max(0, at - 40);
   return (start > 0 ? "…" : "") + text.slice(start, start + len).replace(/\s+/g, " ") + "…";
 }
+/* Page text is light markdown: "### heading", "- item" / "1. item" lists, blank-line paragraphs. Older raw text still shows fine. */
+function mdBlocks(text, q) {
+  const out = [];
+  for (const block of (text || "").split(/\n{2,}/)) {
+    const lines = block.split("\n").filter((l) => l.trim());
+    if (!lines.length) continue;
+    if (lines.length === 1 && /^#{1,4}\s/.test(lines[0])) { out.push(h("h3", { class: "md-h" }, highlight(lines[0].replace(/^#+\s*/, ""), q))); continue; }
+    if (lines.every((l) => /^\s*(- |\d{1,2}[.)] |[a-z][.)] )/.test(l))) {
+      const numbered = lines.every((l) => /^\s*\d/.test(l));
+      out.push(h(numbered ? "ol" : "ul", { class: "md-list" }, lines.map((l) => h("li", {}, highlight(numbered ? l.replace(/^\s*\d{1,2}[.)]\s*/, "") : l.replace(/^\s*- /, ""), q)))));
+      continue;
+    }
+    out.push(h("p", {}, highlight(lines.join(" ").replace(/^#+\s*/, ""), q)));
+  }
+  return out;
+}
 function rulesByPage(setId) {
   const map = {};
   for (const r of effectiveRules(setId)) for (const ref of r.refs || []) (map[pageKey(ref)] ||= []).push(r);
@@ -888,7 +904,7 @@ async function viewJoin(hid, code) {
 
 /* ================================================================== rules */
 
-const rulesUi = { q: "", book: "", showAll: false, question: "", view: localStorage.getItem("pageView") || "picture", open: {} };
+const rulesUi = { q: "", book: "", showAll: false, question: "", open: {} };
 
 async function viewRules(currentKey, params) {
   if (params.has("q")) rulesUi.q = params.get("q");
@@ -1007,15 +1023,13 @@ async function viewRules(currentKey, params) {
       h("div", { class: "row" },
         isGuest() && !activeRoom() ? null : h("button", { class: "primary", onclick: () => logDecisionDialog(null, [{ book: p.book, page: p.page }]) }, "Log a decision about this page"),
         AI_ENABLED ? h("a", { class: "btn", href: "#/ask" }, "Ask the AI") : null,
-        isHouseAdmin() ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&refs=${encodeURIComponent(`${p.book} ${p.page}`)}` }, "Write a house rule") : null),
-      hasPictures() && (game()?.pictureBooks || {})[p.book] ? h("div", {}, h("a", { class: "btn small-btn", href: `#/books/${p.book}/${p.page}` }, "📖 Open this page in the Rulebooks")) : null,
-      hasPictures() ? h("div", { class: "row toggle" },
-        ["picture", "text"].map((v) => h("button", { class: "chip" + (rulesUi.view === v ? " on" : ""), onclick: () => { rulesUi.view = v; try { localStorage.setItem("pageView", v); } catch {} drawReader(); } }, v === "picture" ? "Original page" : "Text"))) : null,
-      hasPictures() && rulesUi.view === "picture" && !rulesUi.q.trim()
-        ? h("div", { class: "panel" }, pictureBox(p.book, p.page, `${bookById(p.book)?.title || p.book}, page ${p.page}`))
-        : h("div", { class: "panel" },
-          h("p", { class: "muted small" }, `Official text${game().source ? ` (${game().source})` : ""}.${hasPictures() ? " Switch to \"Original page\" to see pictures and cards." : " Pictures and card images are not included."}${rulesUi.q.trim() && hasPictures() ? " Showing text because you're searching." : ""}`),
-          h("div", { class: "official" }, highlight(p.text || "(This page is pictures only.)", rulesUi.q))),
+        isHouseAdmin() ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&refs=${encodeURIComponent(`${p.book} ${p.page}`)}`, title: `Adds a house rule to “${rulesetName(setId)}”. The official text stays as it is.` }, "Write a house rule") : null),
+      h("p", { class: "muted small" }, `Decisions go to your house's decision log, and house rules go to the rule set “${rulesetName(setId)}”. Both show up on this page, but the official text never changes.`),
+      h("div", { class: "panel" },
+        h("div", { class: "spread small" },
+          h("span", { class: "muted" }, `Official text${game().source ? ` (${game().source})` : ""}. Never changed by your house.`),
+          hasPictures() && (game()?.pictureBooks || {})[p.book] ? h("a", { class: "btn small-btn", href: `#/books/${p.book}/${p.page}` }, "📖 Open this page in the Rulebooks") : null),
+        h("div", { class: "official md" }, p.text?.trim() ? mdBlocks(p.text, rulesUi.q) : h("p", { class: "muted" }, "(This page is pictures only. Open it in the Rulebooks.)"))),
     ]);
   };
   let t;
@@ -2593,7 +2607,7 @@ async function importPictures(data, progress) {
   const count = Object.values(perBook).reduce((n, r) => n + (r.count || 0), 0);
   await updateDoc(doc(db, "games", gid), { pictureCount: count, pictureBooks: perBook, extraBooks: extra });
   pictureCache.clear();
-  progress(`Done: ${imgs.length} page pictures saved for ${g.name}. They're in the Rulebooks tab and under "Original page" in Rules.`);
+  progress(`Done: ${imgs.length} page pictures saved for ${g.name}. They're in the Rulebooks tab.`);
   toast("Pictures imported.");
 }
 
