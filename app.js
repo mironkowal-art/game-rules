@@ -13,7 +13,7 @@ import {
 const fbApp = initializeApp(firebaseConfig);
 const auth = getAuth(fbApp);
 let db;
-try { db = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
+try { db = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager(), cacheSizeBytes: 200 * 1024 * 1024 }) }); }
 catch { db = initializeFirestore(fbApp, {}); }
 if (new URLSearchParams(location.search).has("emulator")) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
@@ -428,6 +428,28 @@ async function loadPages() {
   state.pagesFor = state.gameId;
 }
 
+/* Pictures of the original pages (imported separately in Admin), loaded one page at a time. */
+const pictureCache = new Map();
+async function pagePicture(book, page, gid = state.gameId) {
+  const id = `${gid}__${book}-${String(page).padStart(2, "0")}`;
+  if (pictureCache.has(id)) return pictureCache.get(id);
+  const pr = getDoc(doc(db, "pagePictures", id)).then((d) => (d.exists() ? d.data() : null)).catch(() => null);
+  pictureCache.set(id, pr);
+  const v = await pr;
+  if (!v) pictureCache.delete(id);
+  return v;
+}
+const hasPictures = () => (game()?.pictureCount || 0) > 0;
+const allBooks = () => [...books(), ...(game()?.extraBooks || [])];
+function pictureBox(book, page, alt) {
+  const box = h("div", { class: "page-picture" }, h("div", { class: "muted small pad" }, "Loading the page picture…"));
+  pagePicture(book, page).then((pic) => {
+    box.replaceChildren(pic ? h("img", { src: pic.data, alt, width: pic.w, height: pic.h, loading: "lazy" })
+      : h("p", { class: "muted small pad" }, navigator.onLine ? "No picture for this page." : "This picture isn't on this phone yet. Open it once while online."));
+  });
+  return box;
+}
+
 function setActiveRoom(id) {
   state.activeRoomId = id || "";
   const key = `activeRoom:${state.houseId}`;
@@ -529,11 +551,54 @@ async function route() {
       case "decide": return viewDecide();
       case "stats": return viewStats();
       case "ask": return viewAsk();
+      case "books": return viewBooks(r.id, r.sub);
       default: return viewRules(r.id, r.params);
     }
   } catch (e) { fail(e); }
 }
 window.addEventListener("hashchange", route);
+
+function viewBooks(bookId, pageStr) {
+  const list = allBooks();
+  if (!hasPictures()) {
+    return render(h("div", { class: "panel stack center pad" }, h("h2", {}, "No page pictures yet"),
+      h("p", { class: "muted" }, "The app's admin can import the pictures of the original rulebook pages in Admin."),
+      isAppAdmin() ? h("a", { class: "btn", href: "#/admin" }, "Go to Admin") : null));
+  }
+  const book = list.find((b) => b.id === bookId) || list.find((b) => b.id === localStorage.getItem("lastBook")) || list[0];
+  try { localStorage.setItem("lastBook", book.id); } catch {}
+  const range = (game()?.pictureBooks || {})[book.id] || {};
+  const first = range.first || 1;
+  const last = range.last || 60;
+  const page = Math.min(Math.max(parseInt(pageStr || localStorage.getItem(`lastPage:${book.id}`) || first, 10) || first, first), last);
+  try { localStorage.setItem(`lastPage:${book.id}`, String(page)); } catch {}
+  const go2 = (pg) => go(`#/books/${book.id}/${pg}`);
+  const sel = h("select", { "aria-label": "Page", onchange: () => go2(sel.value) },
+    Array.from({ length: last - first + 1 }, (_, i) => h("option", { value: first + i }, `Page ${first + i}`)));
+  sel.value = String(page);
+  const key = `${book.id}-${String(page).padStart(2, "0")}`;
+  const hasText = !book.viewOnly;
+  const navRow = h("div", { class: "row" },
+    h("button", { disabled: page <= first, onclick: () => go2(page - 1) }, "← Previous"), sel,
+    h("button", { disabled: page >= last, onclick: () => go2(page + 1) }, "Next →"),
+    hasText ? h("a", { class: "btn", href: `#/rules/${key}` }, "Text & house rules for this page") : null);
+  render(h("div", { class: "stack" },
+    h("div", { class: "chips" }, list.map((b) => h("a", { class: "chip" + (b.id === book.id ? " on" : ""), href: `#/books/${b.id}` }, b.short || b.title))),
+    h("div", { class: "spread" }, h("h1", {}, `${book.title}, page ${page}`), navRow),
+    book.viewOnly ? h("p", { class: "muted small" }, "For reference only: this edition isn't searchable and the AI doesn't use it.") : null,
+    h("div", { class: "panel" }, pictureBox(book.id, page, `${book.title}, page ${page}`)),
+    navRow.cloneNode(true)));
+  // cloned buttons lose their handlers: wire the bottom row again
+  const rows = document.querySelectorAll("#main .stack > .row");
+  const bottom = rows[rows.length - 1];
+  if (bottom) {
+    const [prevB, selB, nextB] = bottom.children;
+    prevB.onclick = () => go2(page - 1); nextB.onclick = () => go2(page + 1);
+    selB.value = String(page); selB.onchange = () => go2(selB.value);
+  }
+  // prefetch neighbours for smooth flipping and offline use
+  if (page < last) pagePicture(book.id, page + 1);
+}
 
 function viewNoGame() {
   render(h("div", { class: "panel stack center pad" },
@@ -621,6 +686,7 @@ function routeGuest(r) {
   document.querySelectorAll("#guest-nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === r.name));
   if (r.name === "rules") return viewRules(r.id, r.params);
   if (r.name === "ask") return viewAsk();
+  if (r.name === "books") return viewBooks(r.id, r.sub);
   return viewRoom(state.profile.guestRoom);
 }
 function viewGuestEnded() {
@@ -795,7 +861,7 @@ async function viewJoin(hid, code) {
 
 /* ================================================================== rules */
 
-const rulesUi = { q: "", book: "", showAll: false, question: "" };
+const rulesUi = { q: "", book: "", showAll: false, question: "", view: localStorage.getItem("pageView") || "picture", open: {} };
 
 async function viewRules(currentKey, params) {
   if (params.has("q")) rulesUi.q = params.get("q");
@@ -831,9 +897,39 @@ async function viewRules(currentKey, params) {
   const active = activeComponentIds();
   const visible = rulesUi.showAll ? state.pages : state.pages.filter((p) => pageInUse(p, active));
   const hiddenCount = state.pages.length - state.pages.filter((p) => pageInUse(p, active)).length;
+  const tocView = () => {
+    const toc = (game()?.toc || []).filter((b) => !rulesUi.book || b.book === rulesUi.book);
+    const keyOf = (book, page) => `${book}-${String(page).padStart(2, "0")}`;
+    const byKey = Object.fromEntries(state.pages.map((x) => [x.key, x]));
+    const link = (book, t, page, cls) => {
+      const k = keyOf(book, page), pg = byKey[k];
+      const hidden = pg && !rulesUi.showAll && !pageInUse(pg, active);
+      if (hidden) return null;
+      return h("a", { class: cls + (k === currentKey ? " current" : ""), href: `#/rules/${k}` },
+        h("span", {}, t), h("span", { class: "row" },
+          byPage[k] ? h("span", { class: "tag house", title: "House rules on this page" }, `${byPage[k].length}`) : null,
+          roomDec[k] ? h("span", { class: "tag game" }, "tonight") : null,
+          h("span", { class: "muted small" }, `p.${page}`)));
+    };
+    return toc.map((b) => h("div", { class: "toc-book stack-tight" },
+      h("h3", {}, bookById(b.book)?.title || b.book),
+      b.chapters.map((c) => {
+        const id = `${b.book}:${c.t}`;
+        const subs = (c.sub || []).map((x) => link(b.book, x.t, x.p, "toc-sub")).filter(Boolean);
+        const head = link(b.book, c.t, c.p, "toc-chap");
+        if (!head && !subs.length) return null;
+        if (!subs.length) return head;
+        const startLink = link(b.book, "Start of chapter", c.p, "toc-sub");
+        const det = h("details", { open: !!rulesUi.open[id] || (currentKey && currentKey.startsWith(b.book) && c.sub.some((x) => keyOf(b.book, x.p) === currentKey)), ontoggle: () => { rulesUi.open[id] = det.open; } },
+          h("summary", { class: "toc-chap" }, h("span", {}, c.t), h("span", { class: "muted small" }, `p.${c.p}`)),
+          h("div", { class: "stack-tight toc-subs" }, startLink, subs));
+        return det;
+      })));
+  };
   const drawResults = () => {
-    const found = searchPages(rulesUi.q, rulesUi.book, byPage, visible);
     results.replaceChildren();
+    if (!rulesUi.q.trim() && game()?.toc?.length) { append(results, tocView()); return; }
+    const found = searchPages(rulesUi.q, rulesUi.book, byPage, visible);
     const question = (rulesUi.question || rulesUi.q).trim();
     append(results, [
       AI_ENABLED && question.split(/\s+/).length >= 3 ? h("button", { class: "ask-ai", onclick: () => askAI(question) },
@@ -885,9 +981,13 @@ async function viewRules(currentKey, params) {
         isGuest() && !activeRoom() ? null : h("button", { class: "primary", onclick: () => logDecisionDialog(null, [{ book: p.book, page: p.page }]) }, "Log a decision about this page"),
         AI_ENABLED ? h("a", { class: "btn", href: "#/ask" }, "Ask the AI") : null,
         isHouseAdmin() ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&refs=${encodeURIComponent(`${p.book} ${p.page}`)}` }, "Write a house rule") : null),
-      h("div", { class: "panel" },
-        h("p", { class: "muted small" }, `Official text${game().source ? ` (${game().source})` : ""}. Pictures and card images are not included.`),
-        h("div", { class: "official" }, highlight(p.text || "(This page is pictures only.)", rulesUi.q))),
+      hasPictures() ? h("div", { class: "row toggle" },
+        ["picture", "text"].map((v) => h("button", { class: "chip" + (rulesUi.view === v ? " on" : ""), onclick: () => { rulesUi.view = v; try { localStorage.setItem("pageView", v); } catch {} drawReader(); } }, v === "picture" ? "Original page" : "Text"))) : null,
+      hasPictures() && rulesUi.view === "picture" && !rulesUi.q.trim()
+        ? h("div", { class: "panel" }, pictureBox(p.book, p.page, `${bookById(p.book)?.title || p.book}, page ${p.page}`))
+        : h("div", { class: "panel" },
+          h("p", { class: "muted small" }, `Official text${game().source ? ` (${game().source})` : ""}.${hasPictures() ? " Switch to \"Original page\" to see pictures and cards." : " Pictures and card images are not included."}${rulesUi.q.trim() && hasPictures() ? " Showing text because you're searching." : ""}`),
+          h("div", { class: "official" }, highlight(p.text || "(This page is pictures only.)", rulesUi.q))),
     ]);
   };
   let t;
@@ -1721,23 +1821,113 @@ async function mergeDecision(r, d) {
   } catch (e) { fail(e); }
 }
 
+const decideUi = { tab: "", status: "", q: "" };
+const openQuestions = () => (game()?.openQuestions || []).filter((q) => !q.component || houseOwnedIds().includes(q.component));
+const voteId = (q) => `${state.gameId}__${q.id}`;
+
 async function viewDecide() {
-  render(h("div", { class: "stack" }, h("h1", {}, "To decide"), h("p", { class: "muted" }, "Loading…")));
-  const items = [];
+  render(h("div", { class: "stack" }, h("h1", {}, "Decisions"), h("p", { class: "muted" }, "Loading…")));
+  const all = [];
   for (const r of state.rooms) {
-    const s = await getDocs(query(hcol("rooms", r.id, "decisions"), where("status", "in", ["later", "requested"])));
-    s.docs.forEach((d) => items.push({ r, d: { id: d.id, ...d.data() } }));
+    const s = await getDocs(hcol("rooms", r.id, "decisions"));
+    s.docs.forEach((d) => all.push({ r, d: { id: d.id, ...d.data() } }));
   }
+  const votes = {};
+  try { (await getDocs(hcol("votes"))).docs.forEach((d) => { votes[d.id] = d.data(); }); } catch { /* rules not published yet */ }
   if (parseRoute().name !== "decide") return;
+  all.sort((a, b) => (toDate(b.d.createdAt)?.getTime() || 0) - (toDate(a.d.createdAt)?.getTime() || 0));
+  const waiting = all.filter(({ d }) => ["later", "requested"].includes(d.status));
+  const questions = openQuestions();
+  const undecidedQ = questions.filter((q) => !votes[voteId(q)]?.decided);
+  if (!decideUi.tab) decideUi.tab = undecidedQ.length ? "vote" : waiting.length ? "waiting" : "log";
+  const tabs = [["vote", `Rulebook questions (${undecidedQ.length})`], ["waiting", `Waiting (${waiting.length})`], ["log", `Decision log (${all.length})`]];
+  const body = h("div", { class: "stack" });
+  const draw = () => {
+    body.replaceChildren();
+    if (decideUi.tab === "vote") append(body, voteTab(questions, votes));
+    else if (decideUi.tab === "waiting") append(body, [
+      h("p", { class: "muted" }, isHouseAdmin()
+        ? "Decisions put off until after the game, or that someone asked to become a house rule. A house rule made here goes into the set the game used."
+        : "Decisions waiting for a house admin. They still applied in the game they were made in."),
+      waiting.length ? waiting.map(({ r, d }) => h("div", { class: "panel stack" },
+        h("div", { class: "small" }, "From ", h("a", { href: `#/rooms/${r.id}` }, r.title), ` · ${fmtDate(r.date)} · set: ${rulesetName(r.rulesetId)}`), decisionCard(r, d)))
+        : h("div", { class: "panel" }, h("p", { class: "muted" }, "Nothing waiting."))]);
+    else append(body, logTab(all));
+  };
   render(h("div", { class: "stack" },
-    h("h1", {}, `To decide: ${house().name}`),
-    h("p", { class: "muted" }, isHouseAdmin()
-      ? `Decisions put off until after the game, or that someone asked to become a house rule. A house rule made here goes into the set the game used.`
-      : "Decisions waiting for a house admin. They still applied in the game they were made in."),
-    items.length ? items.map(({ r, d }) => h("div", { class: "panel stack" },
-      h("div", { class: "small" }, "From ", h("a", { href: `#/rooms/${r.id}` }, r.title), ` · ${fmtDate(r.date)} · set: ${rulesetName(r.rulesetId)}`),
-      decisionCard(r, d)))
-      : h("div", { class: "panel" }, h("p", { class: "muted" }, "Nothing waiting."))));
+    h("h1", {}, `Decisions: ${house().name}`),
+    h("div", { class: "chips" }, tabs.map(([id, label]) => h("button", { class: "chip" + (decideUi.tab === id ? " on" : ""), onclick: () => { decideUi.tab = id; route(); } }, label))),
+    body));
+  draw();
+}
+
+function logTab(all) {
+  const search = h("input", { type: "search", placeholder: "Search decisions…", value: decideUi.q });
+  const st = h("select", { "aria-label": "Status" }, h("option", { value: "" }, "All"), Object.entries(STATUS).map(([k, v]) => h("option", { value: k }, v.label)));
+  st.value = decideUi.status;
+  const list = h("div", { class: "stack" });
+  const drawList = () => {
+    const q = decideUi.q.toLowerCase();
+    const rows = all.filter(({ r, d }) => (!decideUi.status || d.status === decideUi.status)
+      && (!q || `${d.text} ${r.title} ${d.raisedBy || ""} ${d.createdByName || ""}`.toLowerCase().includes(q)));
+    list.replaceChildren();
+    append(list, rows.length ? h("div", { class: "panel stack" }, rows.map(({ r, d }) => h("div", { class: "log-row stack-tight" },
+      h("div", { class: "spread" },
+        h("span", { class: "small" }, h("a", { href: `#/rooms/${r.id}` }, r.title), ` · ${fmtDate(d.createdAt || r.date)}${d.raisedBy ? ` · raised by ${d.raisedBy}` : ""}`),
+        h("span", { class: `tag ${STATUS[d.status]?.cls || ""}` }, STATUS[d.status]?.label || d.status)),
+      h("div", { class: "pre" }, d.text), refLinks(d.refs),
+      d.houseRuleId ? h("div", { class: "small" }, "Became house rule: ", h("a", { href: `#/rule/${d.houseRuleId}` }, state.rules.find((x) => x.id === d.houseRuleId)?.title || "open")) : null)))
+      : h("div", { class: "panel" }, h("p", { class: "muted" }, all.length ? "No decisions match." : "No decisions yet. They're logged in game rooms with \"Log a decision\".")));
+  };
+  search.addEventListener("input", () => { decideUi.q = search.value; drawList(); });
+  st.addEventListener("change", () => { decideUi.status = st.value; drawList(); });
+  drawList();
+  return [h("div", { class: "row" }, h("div", { class: "grow" }, search), st,
+    h("button", { onclick: () => download(`decisions-${house().name}.txt`, all.map(({ r, d }) => `${fmtDate(d.createdAt || r.date)} | ${r.title} | ${STATUS[d.status]?.label || d.status}\n${d.text}\n`).join("\n"), "text/plain") }, "Download")), list];
+}
+
+// Rulebook questions the official text doesn't settle: everyone in the house votes, a house admin makes it a house rule.
+function voteTab(questions, votes) {
+  if (!questions.length) return h("div", { class: "panel" }, h("p", { class: "muted" }, "No open rulebook questions for the add-ons this house owns."));
+  const admin = isHouseAdmin();
+  const me = uid();
+  return [
+    h("p", { class: "muted" }, "Places where the rulebooks contradict each other or don't say. Everyone in the house votes; a house admin then makes the result a house rule. Until then, the AI tells you it's undecided."),
+    questions.map((q) => {
+      const v = votes[voteId(q)] || {};
+      const tally = q.options.map((_, i) => Object.values(v.votes || {}).filter((x) => x.opt === i));
+      const mine = v.votes?.[me]?.opt;
+      const decided = v.decided;
+      const vote = async (i) => {
+        try {
+          const ref = hdoc("votes", voteId(q));
+          const entry = { opt: i, name: myName() };
+          if (v.game) await updateDoc(ref, { [`votes.${me}`]: entry });
+          else await setDoc(ref, { game: state.gameId, qid: q.id, votes: { [me]: entry } });
+          route();
+        } catch (e) { fail(e); }
+      };
+      const decide = async (i) => {
+        if (!(await confirmBox(`Make "${q.options[i]}" the house rule?`, "It's added to the Default house rules, and the AI will use it.", "Make house rule"))) return;
+        try {
+          const ruleId = await saveHouseRule(null, {
+            title: q.title, body: `${q.question}\n\nOur ruling: ${q.options[i]}.`, refs: q.refs || [], tags: ["Group vote", ...(q.component ? [compById(q.component)?.name || q.component] : [])], rulesetId: defaultSetId(),
+          }, "Decided by group vote");
+          await setDoc(hdoc("votes", voteId(q)), { game: state.gameId, qid: q.id, votes: v.votes || {}, decided: { opt: i, ruleId, byName: myName(), at: serverTimestamp() } });
+          toast("House rule saved."); route();
+        } catch (e) { fail(e); }
+      };
+      return h("div", { class: "panel stack" },
+        h("div", { class: "spread" }, h("h2", {}, q.title), decided ? h("span", { class: "tag house" }, "decided") : h("span", { class: "tag later" }, "open")),
+        h("p", {}, q.question), refLinks(q.refs),
+        h("div", { class: "stack-tight" }, q.options.map((o, i) => h("div", { class: "vote-row" + (decided?.opt === i ? " won" : "") },
+          h("button", { class: mine === i ? "primary" : "", disabled: !!decided, onclick: () => vote(i) }, mine === i ? "✓ " : "", o),
+          h("span", { class: "small muted" }, `${tally[i].length} vote${tally[i].length === 1 ? "" : "s"}${tally[i].length ? `: ${tally[i].map((x) => x.name).join(", ")}` : ""}`),
+          q.suggestion === i ? h("span", { class: "tag" }, "suggested") : null,
+          admin && !decided ? h("button", { class: "small-btn", onclick: () => decide(i) }, "Make it the house rule") : null))),
+        decided ? h("p", { class: "small" }, `Decided: ${q.options[decided.opt]} (by ${decided.byName}). `, h("a", { href: `#/rule/${decided.ruleId}` }, "Open the house rule")) : null);
+    }),
+  ];
 }
 
 
@@ -1818,6 +2008,9 @@ async function answerFrom(model, question, chosen, whole) {
   const rules = effectiveRules(setId);
   const notes = (game()?.notes || []).filter((n) => !n.component || activeComponentIds().includes(n.component));
   const decisions = state.activeDecisions.filter((d) => !["dismissed", "house"].includes(d.status));
+  let votes = {};
+  try { (await getDocs(hcol("votes"))).docs.forEach((d) => { votes[d.id] = d.data(); }); } catch { /* ignore */ }
+  const openQs = openQuestions().filter((q) => !votes[voteId(q)]?.decided);
   const prompt = `You are the rules assistant for the board game "${game().name}" in the group "${house().name}".
 Answer the player's question using ONLY the material below. House rules override the official text; tonight's decisions override both for this game only.
 If the material doesn't settle the question, say so plainly and suggest what the group could decide. Never invent rules.
@@ -1838,6 +2031,9 @@ ${rules.length ? rules.map((r) => `- ${r.title}: ${r.body.replace(/\s+/g, " ")} 
 
 KNOWN DIFFERENCES BETWEEN THE BOOKS:
 ${notes.length ? notes.map((n) => `- ${n.title}: ${n.text.replace(/\s+/g, " ")} (pages: ${(n.refs || []).map(pageKey).join(", ")})`).join("\n") : "(none)"}
+
+OPEN QUESTIONS (the rulebooks contradict each other here and the group hasn't voted yet; if the question touches one, say it's undecided, give the options, and point them to the vote under Decisions):
+${openQs.length ? openQs.map((q) => `- ${q.title}: ${q.question.replace(/\s+/g, " ")} Options: ${q.options.join(" / ")}`).join("\n") : "(none)"}
 
 TONIGHT'S DECISIONS:
 ${decisions.length ? decisions.map((d) => `- ${d.text.replace(/\s+/g, " ")}`).join("\n") : "(none)"}
@@ -2081,12 +2277,16 @@ async function viewAdmin() {
         h("td", { class: "small muted" }, g.importedAt ? `imported ${fmtDate(g.importedAt)}` : ""),
         h("td", { class: "small muted" }, g.source || "", g.lastUpdate ? h("div", {}, `Last replaced ${fmtDate(g.lastUpdate.at)}: ${g.lastUpdate.summary}`) : null)))))
         : h("p", { class: "muted" }, "No games yet."),
-      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. House rules, rooms and results are never touched."),
+      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. A pictures file (….pictures.json) adds pictures of the original pages for the Rulebooks tab. House rules, rooms and results are never touched."),
       file,
       h("div", {}, h("button", { class: "primary", onclick: async () => {
         if (!file.files[0]) return toast("Choose the rules file first.", true);
         importing = true;
-        try { await importRules(JSON.parse(await file.files[0].text()), (m) => (status.textContent = importMsg = m)); }
+        try {
+          const data = JSON.parse(await file.files[0].text());
+          const say = (m) => (status.textContent = importMsg = m);
+          if (data.format === "page-images/1") await importPictures(data, say); else await importRules(data, say);
+        }
         catch (err) { fail(err); status.textContent = importMsg = ""; }
         finally { importing = false; }
         route();
@@ -2098,6 +2298,31 @@ async function viewAdmin() {
       h("div", { class: "row" },
         h("button", { onclick: () => exportBackup().catch(fail) }, "Download backup"),
         game() && house() ? h("button", { onclick: exportMarkdown }, `${house().name}: ${game().name} house rules (text)`) : null))));
+}
+
+// Pictures of the original pages: one document per page (each well under Firestore's 1 MB limit).
+async function importPictures(data, progress) {
+  const gid = data.game;
+  const g = state.games.find((x) => x.id === gid);
+  if (!g) throw new Error(`Import the rules file for this game first (game id "${gid}").`);
+  const imgs = data.images || [];
+  for (let i = 0; i < imgs.length; i += 12) {
+    const batch = writeBatch(db);
+    for (const im of imgs.slice(i, i + 12)) {
+      batch.set(doc(db, "pagePictures", `${gid}__${im.book}-${String(im.page).padStart(2, "0")}`), { game: gid, book: im.book, page: im.page, w: im.w || 0, h: im.h || 0, data: im.data });
+    }
+    progress(`Saving pictures ${i + 1}–${Math.min(i + 12, imgs.length)} of ${imgs.length}…`);
+    await batch.commit();
+  }
+  const perBook = {};
+  imgs.forEach((im) => {
+    const r = (perBook[im.book] ||= { first: im.page, last: im.page, count: 0 });
+    r.first = Math.min(r.first, im.page); r.last = Math.max(r.last, im.page); r.count++;
+  });
+  await updateDoc(doc(db, "games", gid), { pictureCount: imgs.length, pictureBooks: perBook, extraBooks: data.books || [] });
+  pictureCache.clear();
+  progress(`Done: ${imgs.length} page pictures saved for ${g.name}. They're in the Rulebooks tab and under "Original page" in Rules.`);
+  toast("Pictures imported.");
 }
 
 async function importRules(data, progress) {
@@ -2146,6 +2371,8 @@ async function importRules(data, progress) {
     ...(lastUpdate ? { lastUpdate: { ...lastUpdate, at: serverTimestamp(), byName: myName() } } : {}),
     name: g.name, short: g.short || g.name, books: g.books || [], civs: g.civs || [], victoryTypes: g.victoryTypes || [],
     components: g.components || [],
+    toc: g.toc || [],
+    openQuestions: g.openQuestions || [],
     notes: (g.notes || []).map((n) => ({ title: n.title, text: n.text, refs: n.refs || [], ...(n.component ? { component: n.component } : {}) })),
     starterRules: (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) })),
     source: data.source || "", importedAt: serverTimestamp(), importedByName: myName(), pageCount: data.pages.length,
