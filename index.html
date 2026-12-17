@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0b0f18">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Game Rules">
+  <title>Game Rules</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/rules" id="brand">Game Rules</a>
+    <div id="pickers" class="game-picker"></div>
+    <nav id="nav" hidden>
+      <a href="#/rules" data-route="rules">Rules</a>
+      <a href="#/ask" data-route="ask" data-ai hidden>Ask AI</a>
+      <a href="#/rooms" data-route="rooms">Game rooms <span id="rooms-count" class="count" hidden></span></a>
+      <a href="#/sets" data-route="sets">House rules</a>
+      <a href="#/decide" data-route="decide">To decide</a>
+      <a href="#/stats" data-route="stats">Wins</a>
+      <a href="#/house" data-route="house">House</a>
+      <a href="#/houses" data-route="houses">Houses</a>
+      <a href="#/accounts" data-route="accounts" data-app-admin hidden>Accounts</a>
+      <a href="#/admin" data-route="admin" data-app-admin hidden>Admin</a>
+    </nav>
+    <nav id="guest-nav" hidden>
+      <a href="#/room" data-route="room">The game</a>
+      <a href="#/rules" data-route="rules">Rules</a>
+      <a href="#/ask" data-route="ask" data-ai hidden>Ask AI</a>
+    </nav>
+    <div class="who" id="who" hidden>
+      <span id="who-name"></span>
+      <button class="link" id="signout">Sign out</button>
+    </div>
+  </header>
+  <div id="offline" class="offline-bar" hidden></div>
+  <main id="main">
+    <p class="muted center pad">Loading…</p>
+  </main>
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

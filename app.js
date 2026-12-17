@@ -1,0 +1,1945 @@
+import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL } from "./config.js";
+import { loadAI } from "./ai.js";
+import {
+  initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
+  signOut, sendPasswordResetEmail, connectAuthEmulator, signInAnonymously,
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, collection, query, where,
+  onSnapshot, serverTimestamp, writeBatch, arrayUnion, arrayRemove, deleteField, connectFirestoreEmulator,
+} from "./fb.js";
+
+/* ================================================================== setup */
+
+const fbApp = initializeApp(firebaseConfig);
+const auth = getAuth(fbApp);
+let db;
+try { db = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
+catch { db = initializeFirestore(fbApp, {}); }
+if (new URLSearchParams(location.search).has("emulator")) {
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", 8080);
+}
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+const STATUS = {
+  game: { label: "this game only", cls: "game" },
+  later: { label: "decide after the game", cls: "later" },
+  requested: { label: "asked to become a house rule", cls: "later" },
+  house: { label: "saved as house rule", cls: "house" },
+  dismissed: { label: "dismissed", cls: "dismissed" },
+};
+
+const state = {
+  user: null, profile: null,
+  houses: [], houseId: localStorage.getItem("houseId") || "",
+  games: [], gameId: localStorage.getItem("gameId") || "",
+  pages: [], pagesFor: null,
+  rulesets: [], rules: [], rooms: [], players: [],
+  activeRoomId: "", activeDecisions: [],
+  subs: [], houseSubs: [], viewSubs: [], roomSub: null,
+};
+const uid = () => state.user?.uid;
+const approved = () => ["member", "admin"].includes(state.profile?.role);
+const isGuest = () => state.profile?.role === "guest";
+const guestLabel = (name) => `${name} (Guest Account)`;
+const playerLabel = (p) => (p.guest ? guestLabel(p.name) : p.name);
+const isAppAdmin = () => state.profile?.role === "admin";
+const house = () => state.houses.find((x) => x.id === state.houseId) || null;
+const houseRole = (hs = house()) => hs?.members?.[uid()]?.role || null;
+const isHouseAdmin = (hs = house()) => houseRole(hs) === "admin";
+const game = () => state.games.find((g) => g.id === state.gameId) || null;
+const books = () => game()?.books || [];
+const bookById = (id) => books().find((b) => b.id === id);
+const defaultSetId = (gid = state.gameId) => `default-${gid}`;
+
+/* Add-ons: which factions/expansions a house owns, and which a game room uses */
+const components = () => game()?.components || [];
+const compById = (id) => components().find((c) => c.id === id);
+function houseOwnedIds(hs = house()) {
+  const all = components().map((c) => c.id);
+  const owned = hs?.owned?.[state.gameId];
+  return Array.isArray(owned) ? all.filter((id) => owned.includes(id) || compById(id)?.base) : all;
+}
+function activeComponentIds() {
+  const r = activeRoom();
+  if (r && Array.isArray(r.components)) return r.components;
+  return houseOwnedIds();
+}
+function pageComponents(p) {
+  return components().filter((c) => (c.pages || []).some((x) => x.book === p.book && x.from <= p.page && p.page <= x.to)).map((c) => c.id);
+}
+function pageInUse(p, active = activeComponentIds()) {
+  const comps = pageComponents(p);
+  return !comps.length || comps.some((id) => active.includes(id));
+}
+function civsInUse(ids = activeComponentIds()) {
+  if (!components().length) return game()?.civs || [];
+  return components().filter((c) => ids.includes(c.id)).flatMap((c) => c.civs || []);
+}
+function victoryOptions(ids = activeComponentIds()) {
+  return (game()?.victoryTypes || []).map((v) => (typeof v === "string" ? { name: v } : v))
+    .filter((v) => !v.component || ids.includes(v.component)).map((v) => v.name);
+}
+const componentNames = (ids) => components().filter((c) => ids.includes(c.id) && !c.base).map((c) => c.name);
+function componentChecklist(selected, { disabled = false, only = null } = {}) {
+  const boxes = components().filter((c) => !only || only.includes(c.id)).map((c) => ({
+    c, box: h("input", { type: "checkbox", checked: c.base || selected.includes(c.id), disabled: disabled || c.base }),
+  }));
+  const el = h("div", { class: "check-grid" }, boxes.map(({ c, box }) => h("label", { class: "row" }, box, h("span", {}, c.name))));
+  el.value = () => boxes.filter((x) => x.box.checked).map((x) => x.c.id);
+  return el;
+}
+
+// Firestore paths inside the current house
+const hcol = (...p) => collection(db, "houses", state.houseId, ...p);
+const hdoc = (...p) => doc(db, "houses", state.houseId, ...p);
+
+/* ============================================================ DOM helpers */
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+    else if (k === "value") el.value = v;
+    else if (k === "checked") el.checked = !!v;
+    else if (v === true) el.setAttribute(k, "");
+    else el.setAttribute(k, String(v));
+  }
+  return append(el, children);
+}
+function append(el, children) {
+  for (const c of [children].flat(Infinity)) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+const $ = (id) => document.getElementById(id);
+function render(...nodes) { const m = $("main"); m.replaceChildren(); append(m, [roomBanner(), nodes]); }
+
+let toastTimer;
+function toast(msg, isError = false) {
+  const t = $("toast");
+  t.textContent = msg; t.className = "toast" + (isError ? " error" : ""); t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), isError ? 6000 : 3000);
+}
+function fail(e) { console.error(e); toast(friendlyError(e), true); }
+function friendlyError(e) {
+  const code = e?.code || "";
+  if (code.includes("permission-denied")) return "You don't have permission to do that.";
+  if (code.includes("invalid-credential") || code.includes("wrong-password") || code.includes("user-not-found")) return "Wrong email or password.";
+  if (code.includes("email-already-in-use")) return "That email already has an account. Try signing in.";
+  if (code.includes("weak-password")) return "Password must be at least 6 characters.";
+  if (code.includes("invalid-email")) return "That email address doesn't look right.";
+  if (code.includes("too-many-requests")) return "Too many attempts. Wait a minute and try again.";
+  if (code.includes("unavailable")) return "Can't reach the database. Check your connection.";
+  return e?.message || String(e);
+}
+
+const toDate = (v) => (v?.toDate ? v.toDate() : v ? new Date(v) : null);
+function fmtDate(v) { const d = toDate(v); return d && !isNaN(d) ? d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : ""; }
+function fmtTime(v) { const d = toDate(v); return d && !isNaN(d) ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : ""; }
+function fmtDateTime(v) { const d = toDate(v); return d && !isNaN(d) ? `${fmtDate(d)}, ${fmtTime(d)}` : ""; }
+const today = () => new Date().toISOString().slice(0, 10);
+const myName = () => state.profile?.name || state.user?.email || "Someone";
+const myDisplayName = () => (isGuest() ? guestLabel(myName()) : myName());
+const byText = (f) => (a, b) => String(f(a) || "").localeCompare(String(f(b) || ""));
+const randomCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => "ABCDEFGHJKMNPQRSTUVWXYZ23456789"[b % 31]).join("");
+
+function dialog(title, body, actions) {
+  return new Promise((resolve) => {
+    const close = (v) => { bg.remove(); resolve(v); };
+    const bg = h("div", { class: "dialog-bg", onclick: (e) => { if (e.target === bg) close(null); } },
+      h("div", { class: "dialog panel stack", role: "dialog", "aria-label": title },
+        h("h2", {}, title), body,
+        h("div", { class: "row" }, actions.map((a) => h("button", { class: a.class || "", type: "button", onclick: async (e) => {
+          if (!a.run) return close(a.value ?? null);
+          const btn = e.currentTarget; btn.disabled = true;
+          const r = await a.run();
+          btn.disabled = false;
+          if (r !== false) close(r ?? a.value ?? true);
+        } }, a.label)))));
+    document.body.append(bg);
+    bg.querySelector("input:not([type=checkbox]):not([type=radio]), textarea")?.focus();
+  });
+}
+const confirmBox = (title, text, ok = "OK", danger = false) =>
+  dialog(title, h("p", {}, text), [{ label: ok, class: danger ? "danger" : "primary", value: true }, { label: "Cancel", value: false }]);
+
+/* ============================================================== references */
+
+function parseRefs(str) {
+  const out = [];
+  const aliases = Object.fromEntries(books().flatMap((b) => [[b.id, b.id], ...(b.aliases || []).map((a) => [a, b.id])]));
+  const alt = Object.keys(aliases).sort((a, b) => b.length - a.length).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  if (!alt) return out;
+  const re = new RegExp(`\\b(${alt})\\b\\s*[-:]?\\s*(?:p(?:age)?\\.?\\s*)?(\\d{1,3})`, "gi");
+  let m;
+  while ((m = re.exec(str || ""))) {
+    const b = aliases[m[1].toLowerCase()];
+    const page = parseInt(m[2], 10);
+    if (b && !out.some((r) => r.book === b && r.page === page)) out.push({ book: b, page });
+  }
+  return out;
+}
+const refsToText = (refs) => (refs || []).map((r) => `${r.book} ${r.page}`).join(", ");
+const pageKey = (r) => `${r.book}-${String(r.page).padStart(2, "0")}`;
+const refLabel = (r) => `${bookById(r.book)?.short || r.book} p.${r.page}`;
+function refLinks(refs) {
+  if (!refs?.length) return null;
+  return h("span", { class: "row small" }, refs.map((r) => h("a", { href: `#/rules/${pageKey(r)}` }, refLabel(r))));
+}
+const refsHelp = () => `Pages, e.g.: ${books().slice(0, 3).map((b, i) => `${b.id} ${[28, 8, 16][i]}`).join(", ")}`;
+
+/* ============================================================== rule sets */
+
+function rulesetsForGame() {
+  const list = state.rulesets.filter((s) => s.id !== defaultSetId());
+  return [{ id: defaultSetId(), name: "Default", kind: "default" }, ...list.sort(byText((s) => s.name))];
+}
+const rulesetName = (id) => (id === defaultSetId() || !id ? "Default" : state.rulesets.find((s) => s.id === id)?.name || "Unknown set");
+const selectedSetKey = () => `rs:${state.houseId}:${state.gameId}`;
+function selectedSet() {
+  const r = activeRoom();
+  if (r) return r.rulesetId || defaultSetId();
+  const s = localStorage.getItem(selectedSetKey());
+  return s && rulesetsForGame().some((x) => x.id === s) ? s : defaultSetId();
+}
+function setSelectedSet(id) { localStorage.setItem(selectedSetKey(), id); }
+
+// The rules players follow in a set: Default's rules, plus the set's own rules (which can replace a Default rule).
+function effectiveRules(setId) {
+  const active = state.rules.filter((r) => r.status !== "archived");
+  const def = active.filter((r) => (r.rulesetId || defaultSetId()) === defaultSetId());
+  if (setId === defaultSetId()) return def.map((r) => ({ ...r, origin: "default" }));
+  const own = active.filter((r) => r.rulesetId === setId);
+  const replaced = new Set(own.map((r) => r.replaces).filter(Boolean));
+  return [...def.filter((r) => !replaced.has(r.id)).map((r) => ({ ...r, origin: "inherited" })), ...own.map((r) => ({ ...r, origin: "own" }))]
+    .sort(byText((r) => r.title));
+}
+
+/* ================================================================= search */
+
+const terms = (q) => (q || "").toLowerCase().split(/\s+/).filter((t) => t.length > 1);
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function highlight(text, q) {
+  const ts = terms(q);
+  if (!ts.length) return [text];
+  const re = new RegExp(`(${ts.map(escapeRe).join("|")})`, "gi");
+  return text.split(re).map((part, i) => (i % 2 ? h("mark", {}, part) : part));
+}
+function snippet(text, q, len = 140) {
+  const low = text.toLowerCase();
+  let at = 0;
+  for (const t of terms(q)) { const i = low.indexOf(t); if (i >= 0) { at = i; break; } }
+  const start = Math.max(0, at - 40);
+  return (start > 0 ? "…" : "") + text.slice(start, start + len).replace(/\s+/g, " ") + "…";
+}
+function rulesByPage(setId) {
+  const map = {};
+  for (const r of effectiveRules(setId)) for (const ref of r.refs || []) (map[pageKey(ref)] ||= []).push(r);
+  return map;
+}
+function roomDecisionsByPage() {
+  const map = {};
+  for (const d of state.activeDecisions) {
+    if (d.status === "dismissed" || d.status === "house") continue;
+    for (const ref of d.refs || []) (map[pageKey(ref)] ||= []).push(d);
+  }
+  return map;
+}
+function searchPages(q, bookFilter, byPage, pages = state.pages) {
+  const ts = terms(q);
+  const list = pages.filter((p) => !bookFilter || p.book === bookFilter);
+  if (!ts.length) return list;
+  return list.map((p) => {
+    const extra = (byPage[p.key] || []).map((r) => `${r.title} ${r.body}`).join(" ");
+    const heads = p.headings.join(" ").toLowerCase();
+    const hay = `${heads} ${p.text} ${extra}`.toLowerCase();
+    let score = 0;
+    for (const t of ts) {
+      const n = hay.split(t).length - 1;
+      if (!n) return null;
+      score += n + (heads.includes(t) ? 5 : 0);
+    }
+    return { p, score };
+  }).filter(Boolean).sort((a, b) => b.score - a.score).map((x) => x.p);
+}
+
+/* ================================================================== auth */
+
+function viewAuth(mode = "signin") {
+  const email = h("input", { type: "email", autocomplete: "email", required: true });
+  const pass = h("input", { type: "password", autocomplete: mode === "signup" ? "new-password" : "current-password", required: true, minlength: 6 });
+  const name = h("input", { type: "text", maxlength: 60, autocomplete: "nickname" });
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      if (mode === "signup") {
+        sessionStorage.setItem("pendingName", name.value.trim());
+        await createUserWithEmailAndPassword(auth, email.value.trim(), pass.value);
+      } else await signInWithEmailAndPassword(auth, email.value.trim(), pass.value);
+    } catch (err) { fail(err); }
+  };
+  render(h("div", { class: "auth-card panel stack" },
+    h("h1", {}, mode === "signup" ? "Create an account" : "Sign in"),
+    h("p", { class: "muted small" }, mode === "signup"
+      ? (currentInvite() ? "You're signing up through a house invite, so you can start right away." : "After you sign up, the app's admin approves your account. If someone sent you a house invite link, open that link first and sign up there: then no approval is needed.")
+      : "Rules, house rules and game rooms for board game groups."),
+    currentInvite() ? h("p", { class: "small" }, "You opened a house invite link. Sign in, or create an account if you don't have one, and you'll join the house straight away.") : null,
+    h("form", { class: "stack", onsubmit: submit },
+      mode === "signup" ? h("label", {}, "Your name (shown to others)", name) : null,
+      h("label", {}, "Email", email), h("label", {}, "Password", pass),
+      h("button", { class: "primary", type: "submit" }, mode === "signup" ? "Create account" : "Sign in")),
+    h("div", { class: "spread small" },
+      h("button", { class: "link", type: "button", onclick: () => viewAuth(mode === "signup" ? "signin" : "signup") },
+        mode === "signup" ? "I already have an account" : "Create an account"),
+      mode === "signin" ? h("button", { class: "link", type: "button", onclick: async () => {
+        if (!email.value.trim()) return toast("Type your email first, then press this again.");
+        try { await sendPasswordResetEmail(auth, email.value.trim()); toast("Password reset email sent."); } catch (err) { fail(err); }
+      } }, "Forgot password?") : null)));
+}
+
+function viewWaiting() {
+  const blocked = state.profile?.role === "blocked";
+  render(h("div", { class: "auth-card panel stack center" },
+    h("h1", {}, blocked ? "No access" : "Waiting for approval"),
+    h("p", {}, blocked ? "The app's admin has removed your access."
+      : `Hi ${myName()}. Your account is created. The app's admin needs to approve it before you can use the app. Ask them, then reload this page.`),
+    h("button", { onclick: () => location.reload() }, "Reload")));
+}
+
+async function ensureProfile(user) {
+  const ref = doc(db, "users", user.uid);
+  const snap = await getDoc(ref);
+  if (snap.exists()) return snap.data();
+  if (user.isAnonymous) return null; // a guest: the guest join page creates the profile
+  const name = (sessionStorage.getItem("pendingName") || user.email.split("@")[0]).slice(0, 60);
+  sessionStorage.removeItem("pendingName");
+  const base = { email: user.email, name, createdAt: serverTimestamp() };
+  const invite = currentInvite();
+  try { await setDoc(ref, { ...base, role: "admin" }); } // only allowed for the owner email
+  catch {
+    // Signing up through a house invite link approves the account straight away.
+    try { if (!invite) throw new Error("no invite"); await setDoc(ref, { ...base, role: "member", viaHouse: invite.hid, viaCode: invite.code }); }
+    catch { await setDoc(ref, { ...base, role: "pending" }); }
+  }
+  return (await getDoc(ref)).data();
+}
+function currentInvite() {
+  const r = parseRoute();
+  return r.name === "join" && r.id && r.sub ? { hid: r.id, code: r.sub } : null;
+}
+// Someone already waiting for approval opens an invite link: the link approves them.
+async function approveViaInvite() {
+  const invite = currentInvite();
+  if (!invite || state.profile?.role !== "pending") return false;
+  try {
+    await updateDoc(doc(db, "users", uid()), { role: "member", viaHouse: invite.hid, viaCode: invite.code });
+    state.profile = (await getDoc(doc(db, "users", uid()))).data();
+    drawNav(); drawPickers(); startGlobalListeners();
+    return true;
+  } catch { return false; }
+}
+
+/* ========================================================= data & listeners */
+
+function stopListeners(list) { while (list.length) { try { list.pop()(); } catch { /* ignore */ } } }
+
+function startGlobalListeners() {
+  stopListeners(state.subs);
+  state.subs.push(onSnapshot(collection(db, "games"), (s) => {
+    state.games = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((g) => g.name));
+    if (!game() && state.games.length) { state.gameId = state.games[0].id; localStorage.setItem("gameId", state.gameId); restartHouse(); }
+    drawPickers();
+    if (!importing) refreshIf(["rules", "admin", "sets", "rooms", "stats", "decide"]);
+  }, fail));
+  state.subs.push(onSnapshot(query(collection(db, "houses"), where("memberUids", "array-contains", uid())), (s) => {
+    state.houses = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((x) => x.name));
+    const had = state.houseId;
+    if (!house()) state.houseId = state.houses[0]?.id || "";
+    localStorage.setItem("houseId", state.houseId);
+    drawPickers();
+    if (had !== state.houseId || !state.houseSubs.length) restartHouse();
+    refreshIf(["house", "houses", "sets", "rule"]);
+  }, fail));
+}
+
+function restartHouse() {
+  stopListeners(state.houseSubs);
+  if (state.roomSub) { state.roomSub(); state.roomSub = null; }
+  Object.assign(state, { rulesets: [], rules: [], rooms: [], players: [], activeDecisions: [] });
+  state.activeRoomId = localStorage.getItem(`activeRoom:${state.houseId}`) || "";
+  if (!state.houseId) return;
+  state.houseSubs.push(onSnapshot(hcol("players"), (s) => {
+    state.players = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((p) => p.name));
+    refreshIf(["stats"]);
+  }, fail));
+  if (!state.gameId) return;
+  state.houseSubs.push(onSnapshot(query(hcol("rulesets"), where("game", "==", state.gameId)), (s) => {
+    state.rulesets = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+    refreshIf(["sets", "rules"]);
+  }, fail));
+  state.houseSubs.push(onSnapshot(query(hcol("houseRules"), where("game", "==", state.gameId)), (s) => {
+    state.rules = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((r) => r.title));
+    refreshIf(["sets", "rules"]);
+  }, fail));
+  state.houseSubs.push(onSnapshot(query(hcol("rooms"), where("game", "==", state.gameId)), (s) => {
+    state.rooms = s.docs.map((d) => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (toDate(b.startedAt)?.getTime() || 0) - (toDate(a.startedAt)?.getTime() || 0));
+    updateNavCounts();
+    refreshIf(["rooms", "stats", "decide"]);
+  }, fail));
+  watchActiveRoom();
+}
+
+function selectHouse(id) {
+  if (id === state.houseId) return;
+  state.houseId = id; localStorage.setItem("houseId", id);
+  restartHouse(); drawPickers(); go("#/rooms");
+}
+function selectGame(id) {
+  if (id === state.gameId) return;
+  state.gameId = id; localStorage.setItem("gameId", id);
+  state.pagesFor = null;
+  restartHouse(); drawPickers(); go("#/rules");
+}
+
+async function loadPages() {
+  if (state.pagesFor === state.gameId) return;
+  const snap = await getDocs(query(collection(db, "rulePages"), where("game", "==", state.gameId)));
+  const order = Object.fromEntries(books().map((b, i) => [b.id, i]));
+  state.pages = snap.docs.map((d) => { const p = d.data(); return { ...p, key: pageKey(p) }; })
+    .sort((a, b) => ((order[a.book] ?? 99) - (order[b.book] ?? 99)) || (a.page - b.page));
+  state.pagesFor = state.gameId;
+}
+
+function setActiveRoom(id) {
+  state.activeRoomId = id || "";
+  const key = `activeRoom:${state.houseId}`;
+  if (id) localStorage.setItem(key, id); else localStorage.removeItem(key);
+  watchActiveRoom();
+}
+function watchActiveRoom() {
+  if (state.roomSub) { state.roomSub(); state.roomSub = null; }
+  state.activeDecisions = [];
+  if (!state.activeRoomId || !state.houseId) return;
+  state.roomSub = onSnapshot(hcol("rooms", state.activeRoomId, "decisions"), (s) => {
+    state.activeDecisions = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+    refreshIf(["rules"]);
+  }, () => setActiveRoom(""));
+}
+const activeRoom = () => state.rooms.find((r) => r.id === state.activeRoomId && r.status === "live") || null;
+
+function refreshIf(routes) {
+  const r = parseRoute();
+  if (!routes.includes(r.name)) return;
+  if (r.name === "rooms" && r.id) return;
+  if (r.name === "rule" && (r.id === "new" || r.sub === "edit")) return;
+  if (document.querySelector(".dialog-bg")) return;
+  const a = document.activeElement;
+  if (a && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName) && $("main").contains(a)) return;
+  route();
+}
+
+/* ================================================================== chrome */
+
+function drawPickers() {
+  const box = $("pickers");
+  box.replaceChildren();
+  if (!approved()) return;
+  if (state.houses.length) {
+    const hs = h("select", { "aria-label": "House", onchange: () => selectHouse(hs.value) },
+      state.houses.map((x) => h("option", { value: x.id }, x.name)));
+    hs.value = state.houseId;
+    box.append(hs);
+  }
+  if (state.games.length > 1) {
+    const gs = h("select", { "aria-label": "Game", onchange: () => selectGame(gs.value) }, state.games.map((g) => h("option", { value: g.id }, g.name)));
+    gs.value = state.gameId;
+    box.append(gs);
+  } else if (game()) box.append(h("span", { class: "muted small" }, game().name));
+}
+function updateNavCounts() {
+  const live = state.rooms.filter((r) => r.status === "live").length;
+  $("rooms-count").textContent = live ? String(live) : "";
+  $("rooms-count").hidden = !live;
+}
+function drawNav() {
+  $("nav").hidden = !approved();
+  document.querySelectorAll("[data-ai]").forEach((el) => (el.hidden = !AI_ENABLED));
+  document.querySelectorAll("[data-app-admin]").forEach((el) => (el.hidden = !isAppAdmin()));
+}
+function roomBanner() {
+  const r = activeRoom();
+  const rt = parseRoute();
+  if (!r || (rt.name === "rooms" && rt.id === r.id) || rt.name === "room") return null;
+  return h("div", { class: "room-banner" },
+    h("span", {}, "Playing in: ", h("strong", {}, r.title), h("span", { class: "muted small" }, ` · rules: ${rulesetName(r.rulesetId)}`)),
+    h("span", { class: "row" },
+      h("a", { class: "btn small-btn", href: isGuest() ? "#/room" : `#/rooms/${r.id}` }, "Back to room"),
+      isGuest() ? null : h("button", { class: "small-btn", onclick: () => { setActiveRoom(""); route(); toast("Left the room on this phone. The game keeps running."); } }, "Leave")));
+}
+
+/* ================================================================= routing */
+
+function parseRoute() {
+  const raw = location.hash.replace(/^#\/?/, "");
+  const [path, qs] = raw.split("?");
+  const [name = "rules", id = null, sub = null] = path.split("/").filter(Boolean).map(decodeURIComponent);
+  return { name, id, sub, params: new URLSearchParams(qs || "") };
+}
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+
+async function route() {
+  stopListeners(state.viewSubs);
+  const r = parseRoute();
+  if (r.name === "guest") return viewGuestJoin(r.id, r.sub, r.params);
+  if (!state.user) return viewAuth();
+  if (isGuest()) return routeGuest(r);
+  if (state.user.isAnonymous) return viewGuestEnded();
+  if (!approved() && !(await approveViaInvite())) return viewWaiting();
+  document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === r.name || (a.dataset.route === "sets" && r.name === "rule")));
+  try {
+    if (r.name === "join") return viewJoin(r.id, r.sub);
+    if (r.name === "accounts") return isAppAdmin() ? viewAccounts() : go("#/rules");
+    if (r.name === "admin") return isAppAdmin() ? viewAdmin() : go("#/rules");
+    if (r.name === "houses") return viewHouses();
+    if (!house()) return viewHouses();
+    if (r.name === "house") return viewHouseSettings();
+    if (!game()) return viewNoGame();
+    switch (r.name) {
+      case "sets": return viewSets(r.id);
+      case "rule": return r.id === "new" ? viewRuleEdit(null) : r.sub === "edit" ? viewRuleEdit(r.id) : viewRule(r.id);
+      case "rooms": return r.id ? viewRoom(r.id) : viewRoomList();
+      case "decide": return viewDecide();
+      case "stats": return viewStats();
+      case "ask": return viewAsk();
+      default: return viewRules(r.id, r.params);
+    }
+  } catch (e) { fail(e); }
+}
+window.addEventListener("hashchange", route);
+
+function viewNoGame() {
+  render(h("div", { class: "panel stack center pad" },
+    h("h2", {}, "No games yet"),
+    isAppAdmin() ? [h("p", {}, "Import a game's rules file to get started."), h("a", { class: "btn", href: "#/admin" }, "Go to Admin")]
+      : h("p", { class: "muted" }, "The app's admin needs to import a game's rules first.")));
+}
+
+
+/* ================================================================= guests */
+
+// Guests open a room's guest link, type a name once, and can follow that one game: rules, house rules, decisions.
+async function viewGuestJoin(hid, rid, params) {
+  const code = params.get("c") || "";
+  if (state.user && !state.user.isAnonymous && approved()) {
+    render(h("div", { class: "auth-card panel stack center" }, h("h1", {}, "You have an account"),
+      h("p", {}, "This is a guest link. Since you're signed in, open the game room from Game rooms instead (you may need to join the house first)."),
+      h("a", { class: "btn", href: "#/rooms" }, "Game rooms")));
+    return;
+  }
+  if (isGuest() && state.profile.guestRoom === rid) return go("#/room");
+  const name = h("input", { type: "text", maxlength: 40, autocomplete: "nickname", required: true, placeholder: "e.g. Dawid" });
+  render(h("div", { class: "auth-card panel stack" },
+    h("h1", {}, "Join the game as a guest"),
+    h("p", { class: "muted small" }, "No account needed. Type the name the others know you by. You'll appear as a guest, and guest wins aren't added to the house's win table."),
+    h("form", { class: "stack", onsubmit: async (e) => {
+      e.preventDefault();
+      const n = name.value.trim().slice(0, 40);
+      if (!n) return;
+      try {
+        if (!state.user) await signInAnonymously(auth);
+        await waitFor(() => state.user);
+        await setDoc(doc(db, "users", state.user.uid), { name: n, role: "guest", guestHouse: hid, guestRoom: rid, createdAt: serverTimestamp() });
+        await updateDoc(doc(db, "houses", hid, "rooms", rid), {
+          guests: arrayUnion(state.user.uid), lastGuestCode: code,
+          players: arrayUnion({ playerId: `guest-${state.user.uid}`, name: n, civ: "", guest: true }),
+        });
+        state.profile = (await getDoc(doc(db, "users", state.user.uid))).data();
+        await startGuest();
+        go("#/room");
+      } catch (err) {
+        console.error(err);
+        render(h("div", { class: "auth-card panel stack center" }, h("h1", {}, "Couldn't join"),
+          h("p", {}, "The guest link is wrong, has been replaced, or the game has ended. Ask the host for the current link.")));
+      }
+    } },
+      h("label", {}, "Your name", name),
+      h("button", { class: "primary", type: "submit" }, "Join the game"))));
+}
+function waitFor(fn, ms = 8000) {
+  return new Promise((res, rej) => {
+    const t0 = Date.now();
+    const tick = () => (fn() ? res(fn()) : Date.now() - t0 > ms ? rej(new Error("Timed out")) : setTimeout(tick, 50));
+    tick();
+  });
+}
+async function startGuest() {
+  stopListeners(state.subs); stopListeners(state.houseSubs);
+  const p = state.profile;
+  state.houseId = p.guestHouse;
+  const hs = await getDoc(doc(db, "houses", p.guestHouse));
+  state.houses = [{ id: p.guestHouse, name: hs.data()?.name || "House", members: {} }];
+  state.subs.push(onSnapshot(collection(db, "games"), (s) => {
+    state.games = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+    refreshIf(["rules", "room"]);
+  }, fail));
+  state.subs.push(onSnapshot(hdoc("rooms", p.guestRoom), (s) => {
+    const room = s.exists() ? { id: s.id, ...s.data() } : null;
+    state.rooms = room ? [room] : [];
+    if (room && (room.game !== state.gameId || !state.houseSubs.length)) {
+      state.gameId = room.game; state.pagesFor = null;
+      stopListeners(state.houseSubs);
+      state.houseSubs.push(onSnapshot(query(hcol("rulesets"), where("game", "==", room.game)), (x) => { state.rulesets = x.docs.map((d) => ({ id: d.id, ...d.data() })); refreshIf(["rules"]); }, fail));
+      state.houseSubs.push(onSnapshot(query(hcol("houseRules"), where("game", "==", room.game)), (x) => { state.rules = x.docs.map((d) => ({ id: d.id, ...d.data() })); refreshIf(["rules"]); }, fail));
+    }
+    if (room && isLive(room)) { if (state.activeRoomId !== room.id) setActiveRoom(room.id); }
+    refreshIf(["rules"]);
+  }, fail));
+  $("nav").hidden = true; $("guest-nav").hidden = false; $("signout").textContent = "Leave game";
+  document.querySelectorAll("[data-ai]").forEach((el) => (el.hidden = !AI_ENABLED));
+  $("who-name").textContent = myDisplayName();
+}
+function routeGuest(r) {
+  if (!game()) return render(h("p", { class: "muted center pad" }, "Loading…"));
+  document.querySelectorAll("#guest-nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === r.name));
+  if (r.name === "rules") return viewRules(r.id, r.params);
+  if (r.name === "ask") return viewAsk();
+  return viewRoom(state.profile.guestRoom);
+}
+function viewGuestEnded() {
+  render(h("div", { class: "auth-card panel stack center" }, h("h1", {}, "Guest session ended"),
+    h("p", {}, "Open the game's guest link again to rejoin, or sign in with an account."),
+    h("button", { onclick: () => signOut(auth) }, "Sign in with an account")));
+}
+
+/* ================================================================= houses */
+
+function viewHouses() {
+  render(h("div", { class: "stack" },
+    h("div", { class: "spread" }, h("h1", {}, "Your houses"), h("button", { class: "primary", onclick: () => newHouseDialog() }, "Create a house")),
+    h("p", { class: "muted" }, "A house is a group that plays together. Each house has its own house rules, game rooms, players and wins. You can be in several houses. To join a house, ask one of its admins for the invite link."),
+    h("div", { class: "panel list" }, state.houses.length ? state.houses.map((x) => h("div", { class: "item spread" },
+      h("div", {}, h("strong", {}, x.name), h("div", { class: "muted small" }, `${Object.keys(x.members || {}).length} member(s) · you're ${houseRole(x)}`)),
+      x.id === state.houseId ? h("span", { class: "tag house" }, "current") : h("button", { onclick: () => selectHouse(x.id) }, "Switch to it")))
+      : h("p", { class: "muted" }, "You're not in any house yet. Create one, or open an invite link from someone else."))));
+}
+
+async function newHouseDialog() {
+  const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. House X" });
+  const tpl = h("select", {}, h("option", { value: "" }, "Start empty"), state.houses.map((x) => h("option", { value: x.id }, `Copy from ${x.name}`)));
+  const withPlayers = h("input", { type: "checkbox" });
+  const id = await dialog("Create a house", h("div", { class: "stack" },
+    h("label", {}, "Name", name),
+    h("label", {}, "Start from", tpl),
+    h("p", { class: "muted small" }, "Copying takes every game's rule sets and house rules from that house as they are now. Game rooms and wins are not copied. After that the two houses are independent."),
+    h("label", { class: "row" }, withPlayers, h("span", {}, "Also copy its player names"))), [
+    { label: "Create house", class: "primary", run: async () => {
+      if (!name.value.trim()) { toast("Give the house a name.", true); return false; }
+      try { return await createHouse(name.value.trim(), tpl.value, withPlayers.checked); } catch (e) { fail(e); return false; }
+    } },
+    { label: "Cancel", value: null }]);
+  if (id) { toast("House created."); state.houseId = id; localStorage.setItem("houseId", id); restartHouse(); drawPickers(); go("#/house"); }
+}
+
+async function createHouse(name, templateId, withPlayers) {
+  const ref = await addDoc(collection(db, "houses"), {
+    name, inviteCode: randomCode(), createdAt: serverTimestamp(), createdBy: uid(),
+    members: { [uid()]: { role: "admin", name: myName() } }, memberUids: [uid()],
+    ...(templateId ? { templateFrom: state.houses.find((x) => x.id === templateId)?.name || "", owned: state.houses.find((x) => x.id === templateId)?.owned || {} } : {}),
+  });
+  if (templateId) {
+    const src = (...p) => collection(db, "houses", templateId, ...p);
+    const dst = (...p) => doc(db, "houses", ref.id, ...p);
+    const srcName = state.houses.find((x) => x.id === templateId)?.name || "another house";
+    const sets = await getDocs(src("rulesets"));
+    for (const s of sets.docs) await setDoc(dst("rulesets", s.id), { ...s.data(), copiedFrom: srcName, createdAt: serverTimestamp() });
+    const rules = await getDocs(src("houseRules"));
+    for (const r of rules.docs) {
+      const d = r.data();
+      if (d.status === "archived") continue;
+      await setDoc(dst("houseRules", r.id), {
+        ...d, version: 1, copiedFrom: srcName, sourceRoom: null, lastNote: `Copied from ${srcName}`,
+        createdAt: serverTimestamp(), createdBy: uid(), createdByName: myName(), updatedAt: serverTimestamp(), updatedBy: uid(), updatedByName: myName(),
+      });
+    }
+    if (withPlayers) {
+      const ps = await getDocs(src("players"));
+      for (const p of ps.docs) await setDoc(dst("players", p.id), { name: p.data().name, createdAt: serverTimestamp(), createdBy: uid() });
+    }
+  }
+  return ref.id;
+}
+
+function viewHouseSettings() {
+  const hs = house();
+  const admin = isHouseAdmin();
+  const link = `${location.origin}${location.pathname}#/join/${hs.id}/${hs.inviteCode || ""}`;
+  const name = h("input", { type: "text", maxlength: 60, value: hs.name, disabled: !admin });
+  const members = Object.entries(hs.members || {}).sort(byText(([, m]) => m.name));
+  render(h("div", { class: "stack" },
+    h("h1", {}, hs.name),
+    hs.templateFrom ? h("p", { class: "muted small" }, `Started as a copy of ${hs.templateFrom}.`) : null,
+    admin ? h("div", { class: "panel stack" },
+      h("h2", {}, "Invite people"),
+      h("p", { class: "small" }, "Send this link to people you want in this house. If they don't have an account, they create one from the link and are in straight away, with no approval needed. Anyone with the link can get in, so only share it with people you trust, and make a new link if it leaks."),
+      h("div", { class: "row" }, h("input", { type: "text", readonly: true, value: link, class: "grow", onfocus: (e) => e.target.select() }),
+        h("button", { onclick: () => navigator.clipboard?.writeText(link).then(() => toast("Link copied.")).catch(() => toast("Copy the link by hand.")) }, "Copy")),
+      h("button", { class: "link", onclick: async () => {
+        if (!(await confirmBox("Make a new invite link?", "The old link stops working. People already in the house stay in it.", "New link"))) return;
+        updateDoc(doc(db, "houses", hs.id), { inviteCode: randomCode() }).then(() => toast("New link made.")).catch(fail);
+      } }, "Make a new link (stops the old one)")) : null,
+    h("div", { class: "panel stack" },
+      h("h2", {}, "Members"),
+      h("table", {}, h("tbody", {}, members.map(([id, m]) => {
+        const sel = h("select", { disabled: !admin || id === uid(), onchange: async () => {
+          try { await updateDoc(doc(db, "houses", hs.id), { [`members.${id}.role`]: sel.value }); toast(`${m.name} is now ${sel.value} in ${hs.name}.`); } catch (e) { fail(e); sel.value = m.role; }
+        } }, ["member", "admin"].map((r) => h("option", { value: r }, r)));
+        sel.value = m.role;
+        return h("tr", {}, h("td", {}, m.name, id === uid() ? " (you)" : ""), h("td", {}, sel),
+          h("td", {}, admin && id !== uid() ? h("button", { class: "danger small-btn", onclick: async () => {
+            if (!(await confirmBox(`Remove ${m.name}?`, `${m.name} loses access to ${hs.name}. Their past games and decisions stay.`, "Remove", true))) return;
+            updateDoc(doc(db, "houses", hs.id), { [`members.${id}`]: deleteField(), memberUids: arrayRemove(id) }).catch(fail);
+          } }, "Remove") : null));
+      })))),
+    game() && components().length ? (() => {
+      const list = componentChecklist(houseOwnedIds(hs), { disabled: !admin });
+      return h("div", { class: "panel stack" },
+        h("h2", {}, `${game().name}: what we own`),
+        h("p", { class: "small muted" }, "Factions and add-ons this house plays with. Rules pages, faction lists, win types and the AI only use these. Each game room can leave some out."),
+        list,
+        admin ? h("div", {}, h("button", { onclick: () => updateDoc(doc(db, "houses", hs.id), { [`owned.${state.gameId}`]: list.value() }).then(() => toast("Saved.")).catch(fail) }, "Save")) : null);
+    })() : null,
+    admin ? h("div", { class: "panel stack" },
+      h("h2", {}, "House name"), name,
+      h("div", {}, h("button", { onclick: () => updateDoc(doc(db, "houses", hs.id), { name: name.value.trim() || hs.name }).then(() => toast("Renamed.")).catch(fail) }, "Save name"))) : null,
+    h("div", { class: "panel stack" },
+      h("h2", {}, "Player names"),
+      h("p", { class: "muted small" }, "Everyone who has played in this house, with or without an account. Renaming someone updates the win table."),
+      state.players.length ? h("div", { class: "list" }, state.players.map((p) => {
+        const inp = h("input", { type: "text", value: p.name, maxlength: 60, disabled: !admin });
+        return h("div", { class: "item row" }, h("div", { class: "grow" }, inp), p.uid ? h("span", { class: "tag" }, "has account") : null,
+          admin ? h("button", { onclick: () => updateDoc(hdoc("players", p.id), { name: inp.value.trim() || p.name }).then(() => toast("Renamed.")).catch(fail) }, "Save") : null);
+      })) : h("p", { class: "muted small" }, "None yet.")),
+    h("div", { class: "panel stack" },
+      h("h2", {}, "Backup"),
+      h("p", { class: "small muted" }, `Download ${hs.name}'s rule sets, house rules with history, game rooms with decisions and results, and player names.`),
+      h("div", { class: "row" },
+        h("button", { onclick: () => exportBackup(hs).catch(fail) }, "Download backup"),
+        game() ? h("button", { onclick: exportMarkdown }, `${game().name} house rules (text)`) : null)),
+    h("div", { class: "panel stack" },
+      h("h2", {}, "Leave or delete"),
+      h("div", { class: "row" },
+        h("button", { onclick: async () => {
+          const admins = Object.values(hs.members || {}).filter((m) => m.role === "admin").length;
+          if (isHouseAdmin() && admins < 2) return toast("Make someone else an admin first.", true);
+          if (!(await confirmBox(`Leave ${hs.name}?`, "You'll need a new invite link to come back.", "Leave", true))) return;
+          try { await updateDoc(doc(db, "houses", hs.id), { [`members.${uid()}`]: deleteField(), memberUids: arrayRemove(uid()) }); state.houseId = ""; go("#/houses"); } catch (e) { fail(e); }
+        } }, "Leave house"),
+        admin ? h("button", { class: "danger", onclick: () => deleteHouse(hs) }, "Delete house") : null))));
+}
+
+async function deleteHouse(hs) {
+  const typed = h("input", { type: "text", placeholder: hs.name });
+  const ok = await dialog(`Delete ${hs.name}?`, h("div", { class: "stack" },
+    h("p", {}, "This deletes the house with all its house rules, rule sets, game rooms, decisions, players and wins, for every member. It can't be undone. Download a backup first if you might want it."),
+    h("label", {}, "Type the house name to confirm", typed)), [
+    { label: "Delete everything", class: "danger", run: () => (typed.value.trim() === hs.name ? true : (toast("The name doesn't match.", true), false)) },
+    { label: "Cancel", value: null }]);
+  if (!ok) return;
+  try {
+    const del = async (path) => { for (const d of (await getDocs(collection(db, ...path))).docs) await deleteDoc(d.ref); };
+    for (const r of (await getDocs(collection(db, "houses", hs.id, "rooms"))).docs) await del(["houses", hs.id, "rooms", r.id, "decisions"]);
+    for (const r of (await getDocs(collection(db, "houses", hs.id, "houseRules"))).docs) await del(["houses", hs.id, "houseRules", r.id, "history"]);
+    for (const c of ["rooms", "houseRules", "rulesets", "players"]) await del(["houses", hs.id, c]);
+    await deleteDoc(doc(db, "houses", hs.id));
+    state.houseId = ""; localStorage.removeItem("houseId");
+    toast("House deleted."); go("#/houses");
+  } catch (e) { fail(e); }
+}
+
+async function viewJoin(hid, code) {
+  const already = state.houses.find((x) => x.id === hid);
+  if (already) { selectHouse(hid); return; }
+  render(h("div", { class: "auth-card panel stack center" }, h("h1", {}, "Joining house…")));
+  try {
+    await updateDoc(doc(db, "houses", hid), {
+      [`members.${uid()}`]: { role: "member", name: myName() }, memberUids: arrayUnion(uid()), lastJoinCode: code || "",
+    });
+    state.houseId = hid; localStorage.setItem("houseId", hid);
+    toast("You joined the house.");
+    setTimeout(() => go("#/rooms"), 300);
+  } catch (e) {
+    render(h("div", { class: "auth-card panel stack center" }, h("h1", {}, "Couldn't join"),
+      h("p", {}, "The invite link is wrong or has been replaced. Ask the house's admin for a new one."),
+      h("a", { class: "btn", href: "#/houses" }, "Your houses")));
+    console.error(e);
+  }
+}
+
+/* ================================================================== rules */
+
+const rulesUi = { q: "", book: "", showAll: false };
+
+async function viewRules(currentKey, params) {
+  if (params.has("q")) rulesUi.q = params.get("q");
+  await loadPages();
+  if (!state.pages.length) {
+    return render(h("div", { class: "panel stack center pad" }, h("h2", {}, `No rules loaded for ${game().name}`),
+      isAppAdmin() ? h("a", { class: "btn", href: "#/admin" }, "Import them in Admin") : h("p", { class: "muted" }, "The app's admin needs to import them.")));
+  }
+  if (rulesUi.book && !bookById(rulesUi.book)) rulesUi.book = "";
+  const setId = selectedSet();
+  const inRoomNow = !!activeRoom();
+  const byPage = rulesByPage(setId);
+  const roomDec = roomDecisionsByPage();
+  const setSel = h("select", { disabled: inRoomNow, "aria-label": "Rule set", onchange: () => { setSelectedSet(setSel.value); route(); } },
+    rulesetsForGame().map((s) => h("option", { value: s.id }, s.name)));
+  setSel.value = setId;
+  const searchBox = h("input", { type: "search", placeholder: "Search rules and house rules…", value: rulesUi.q, "aria-label": "Search" });
+  const chips = h("div", { class: "chips" });
+  const results = h("div", { class: "results" });
+  const reader = h("div", { class: "stack" });
+
+  const drawChips = () => chips.replaceChildren(...[{ id: "", short: "All books" }, ...books()].map((b) =>
+    h("button", { class: "chip" + (rulesUi.book === b.id ? " on" : ""), onclick: () => { rulesUi.book = b.id; drawChips(); drawResults(); } }, b.short)));
+  const active = activeComponentIds();
+  const visible = rulesUi.showAll ? state.pages : state.pages.filter((p) => pageInUse(p, active));
+  const hiddenCount = state.pages.length - state.pages.filter((p) => pageInUse(p, active)).length;
+  const drawResults = () => {
+    const found = searchPages(rulesUi.q, rulesUi.book, byPage, visible);
+    results.replaceChildren();
+    append(results, [
+      h("p", { class: "muted small" }, rulesUi.q ? `${found.length} page(s) match` : `${found.length} pages`),
+      found.slice(0, 200).map((p) => h("a", { class: "result" + (p.key === currentKey ? " current" : ""), href: `#/rules/${p.key}` },
+        h("span", { class: "spread" }, h("span", { class: "ref" }, refLabel(p)),
+          h("span", { class: "row" },
+            roomDec[p.key] ? h("span", { class: "tag game" }, "tonight") : null,
+            byPage[p.key] ? h("span", { class: "tag house" }, `${byPage[p.key].length} house rule${byPage[p.key].length > 1 ? "s" : ""}`) : null)),
+        h("span", {}, p.headings.slice(0, 3).join(" · ") || "(pictures)"),
+        rulesUi.q ? h("span", { class: "snip" }, snippet(p.text, rulesUi.q)) : null)),
+    ]);
+  };
+  const drawReader = () => {
+    reader.replaceChildren();
+    const p = state.pages.find((x) => x.key === currentKey);
+    if (!p) {
+      const eff = effectiveRules(setId);
+      append(reader, h("div", { class: "panel stack" },
+        h("h2", {}, "Find a rule"),
+        h("p", { class: "muted" }, `Search, or pick a book. Green tags mark pages changed by ${house().name}'s house rules (set: ${rulesetName(setId)}). "Tonight" marks decisions from the room you're playing in.`),
+        h("h3", {}, `House rules in "${rulesetName(setId)}"`),
+        eff.length ? h("div", { class: "list" }, eff.map((r) => h("div", { class: "item stack-tight" }, isGuest() ? h("strong", {}, r.title) : h("a", { class: "title", href: `#/rule/${r.id}` }, r.title), " ", refLinks(r.refs), isGuest() ? h("div", { class: "pre small" }, r.body) : null)))
+          : h("p", { class: "muted small" }, "None yet.")));
+      return;
+    }
+    const nav = visible.includes(p) ? visible : state.pages;
+    const idx = nav.indexOf(p);
+    const prev = nav[idx - 1], next = nav[idx + 1];
+    const notInUse = !pageInUse(p, active);
+    append(reader, [
+      notInUse ? h("div", { class: "notice small" }, `This page is for ${pageComponents(p).map((id) => compById(id)?.name).join(" / ")}, which ${activeRoom() ? "this game room isn't using" : `${house()?.name || "your house"} hasn't marked as owned`}.`) : null,
+      h("div", { class: "spread" },
+        h("h1", {}, `${bookById(p.book)?.title || p.book}, page ${p.page}`),
+        h("div", { class: "row" },
+          prev ? h("a", { class: "btn", href: `#/rules/${prev.key}` }, "← ", refLabel(prev)) : null,
+          next ? h("a", { class: "btn", href: `#/rules/${next.key}` }, refLabel(next), " →") : null)),
+      (roomDec[p.key] || []).map((d) => h("div", { class: "decision-box stack" },
+        h("div", { class: "spread" }, h("h3", {}, "Tonight's decision"), h("span", { class: `tag ${STATUS[d.status]?.cls}` }, STATUS[d.status]?.label)),
+        h("div", { class: "pre" }, d.text), d.raisedBy ? h("div", { class: "muted small" }, `Raised by ${d.raisedBy}`) : null)),
+      (byPage[p.key] || []).map((r) => h("div", { class: "house-box stack" },
+        h("div", { class: "spread" }, h("h3", {}, "House rule: ", r.title),
+          h("span", { class: "row small" }, r.origin === "own" ? h("span", { class: "tag custom" }, rulesetName(r.rulesetId)) : null, isGuest() ? null : h("a", { href: `#/rule/${r.id}` }, "Open"))),
+        h("div", { class: "pre" }, highlight(r.body || "", rulesUi.q)))),
+      h("div", { class: "row" },
+        isGuest() && !activeRoom() ? null : h("button", { class: "primary", onclick: () => logDecisionDialog(null, [{ book: p.book, page: p.page }]) }, "Log a decision about this page"),
+        AI_ENABLED ? h("a", { class: "btn", href: "#/ask" }, "Ask the AI") : null,
+        isHouseAdmin() ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&refs=${encodeURIComponent(`${p.book} ${p.page}`)}` }, "Write a house rule") : null),
+      h("div", { class: "panel" },
+        h("p", { class: "muted small" }, `Official text${game().source ? ` (${game().source})` : ""}. Pictures and card images are not included.`),
+        h("div", { class: "official" }, highlight(p.text || "(This page is pictures only.)", rulesUi.q))),
+    ]);
+  };
+  let t;
+  searchBox.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { rulesUi.q = searchBox.value; drawResults(); drawReader(); }, 180); });
+  drawChips(); drawResults(); drawReader();
+  render(h("div", { class: "rules-layout" + (currentKey ? " reading" : "") },
+    h("div", { class: "panel stack" },
+      h("label", { class: "row small" }, h("span", {}, "House rules:"), h("div", { class: "grow" }, setSel)),
+      inRoomNow ? h("p", { class: "muted small" }, "Set by the room you're playing in.") : null,
+      searchBox, chips,
+      hiddenCount ? h("label", { class: "row small muted" },
+        h("input", { type: "checkbox", checked: rulesUi.showAll, onchange: (e) => { rulesUi.showAll = e.target.checked; route(); } }),
+        h("span", {}, `Show ${hiddenCount} page(s) for add-ons not in use`)) : null,
+      results),
+    reader));
+  const cur = results.querySelector(".current");
+  if (cur) results.scrollTop = cur.offsetTop - results.offsetTop - 60;
+  if (currentKey) window.scrollTo({ top: 0 });
+}
+
+/* ============================================================ rule sets */
+
+function viewSets(setIdParam) {
+  const sets = rulesetsForGame();
+  const setId = sets.some((s) => s.id === setIdParam) ? setIdParam : selectedSet();
+  const set = sets.find((s) => s.id === setId);
+  const isDefault = setId === defaultSetId();
+  const eff = effectiveRules(setId);
+  const admin = isHouseAdmin();
+  const starters = game().starterRules || [];
+  const defaultEmpty = !state.rules.some((r) => (r.rulesetId || defaultSetId()) === defaultSetId());
+  render(h("div", { class: "stack" },
+    h("div", { class: "spread" }, h("h1", {}, `House rules: ${house().name}`),
+      admin ? h("button", { onclick: newSetDialog }, "New rule set") : null),
+    h("div", { class: "chips" }, sets.map((s) => h("a", { class: "chip" + (s.id === setId ? " on" : ""), href: `#/sets/${s.id}` }, s.name))),
+    h("div", { class: "panel stack" },
+      h("div", { class: "spread" },
+        h("div", {}, h("h2", {}, set.name), h("p", { class: "muted small" }, isDefault
+          ? `The standard house rules for ${game().name} in ${house().name}. Every room uses these unless it picks a custom set.`
+          : `A custom set: everything in Default, plus the rules below marked "${set.name}". It's live: pick it when you open a game room.${set.copiedFrom ? ` Copied from ${set.copiedFrom}.` : ""}`)),
+        h("div", { class: "row" },
+          admin ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}` }, "New house rule") : null,
+          h("button", { onclick: () => copySetDialog(setId) }, "Copy set to another house"),
+          admin && !isDefault ? h("button", { onclick: () => renameSet(set) }, "Rename") : null,
+          admin && !isDefault ? h("button", { class: "danger", onclick: () => deleteSet(set) }, "Delete set") : null)),
+      isDefault && defaultEmpty && admin && starters.length ? h("div", { class: "notice row" },
+        h("span", { class: "grow" }, `There are ${starters.length} suggested starter house rules for ${game().name}.`),
+        h("button", { class: "house", onclick: addStarters }, "Add them to Default")) : null,
+      eff.length ? h("div", { class: "list" }, eff.map((r) => h("div", { class: "item stack-tight" },
+        h("div", { class: "spread" },
+          h("a", { class: "title", href: `#/rule/${r.id}` }, r.title),
+          h("span", { class: "row" },
+            r.origin === "own" ? h("span", { class: "tag custom" }, set.name) : null,
+            r.origin === "inherited" ? h("span", { class: "tag" }, "from Default") : null,
+            r.replaces ? h("span", { class: "tag custom" }, "replaces a Default rule") : null,
+            (r.tags || []).map((x) => h("span", { class: "tag" }, x)))),
+        refLinks(r.refs),
+        h("div", { class: "row" },
+          admin && r.origin === "inherited" ? h("a", { class: "btn small-btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&replaces=${r.id}` }, `Change it in ${set.name}`) : null,
+          admin && r.origin === "own" ? h("button", { class: "small-btn", onclick: () => mergeIntoDefault(r) }, "Merge into Default") : null))))
+        : h("p", { class: "muted" }, "No house rules in this set yet.")),
+    archivedList(setId)));
+}
+
+function archivedList(setId) {
+  const arch = state.rules.filter((r) => r.status === "archived" && (r.rulesetId || defaultSetId()) === setId);
+  if (!arch.length) return null;
+  return h("details", { class: "panel" }, h("summary", {}, `Archived (${arch.length})`),
+    h("div", { class: "list" }, arch.map((r) => h("div", { class: "item" }, h("a", { class: "title", href: `#/rule/${r.id}` }, r.title), h("span", { class: "muted small" }, ` · ${r.lastNote || ""}`)))));
+}
+
+async function newSetDialog() {
+  const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. Quick game, Borg night" });
+  const desc = h("input", { type: "text", maxlength: 200, placeholder: "What's different (optional)" });
+  const id = await dialog("New rule set", h("div", { class: "stack" },
+    h("p", { class: "muted small" }, "A custom set starts with everything in Default. Add rules to it, or change Default rules just for this set."),
+    h("label", {}, "Name", name), h("label", {}, "Description", desc)), [
+    { label: "Create", class: "primary", run: async () => {
+      if (!name.value.trim()) { toast("Give the set a name.", true); return false; }
+      try { return (await addDoc(hcol("rulesets"), { game: state.gameId, name: name.value.trim(), description: desc.value.trim(), kind: "custom", createdAt: serverTimestamp(), createdBy: uid() })).id; }
+      catch (e) { fail(e); return false; }
+    } }, { label: "Cancel", value: null }]);
+  if (id) go(`#/sets/${id}`);
+}
+async function renameSet(set) {
+  const name = h("input", { type: "text", maxlength: 60, value: set.name });
+  const ok = await dialog("Rename set", name, [{ label: "Save", class: "primary", run: () => updateDoc(hdoc("rulesets", set.id), { name: name.value.trim() || set.name }).then(() => true).catch((e) => (fail(e), false)) }, { label: "Cancel", value: null }]);
+  if (ok) route();
+}
+async function deleteSet(set) {
+  const own = state.rules.filter((r) => r.rulesetId === set.id);
+  if (!(await confirmBox(`Delete "${set.name}"?`, `Its ${own.length} own rule(s) are deleted. Default isn't touched. Rooms that used this set keep their decisions.`, "Delete", true))) return;
+  try {
+    for (const r of own) {
+      for (const hd of (await getDocs(hcol("houseRules", r.id, "history"))).docs) await deleteDoc(hd.ref);
+      await deleteDoc(hdoc("houseRules", r.id));
+    }
+    await deleteDoc(hdoc("rulesets", set.id));
+    toast("Set deleted."); go("#/sets");
+  } catch (e) { fail(e); }
+}
+async function addStarters() {
+  try {
+    const owned = houseOwnedIds();
+    for (const r of game().starterRules || []) {
+      if (r.component && !owned.includes(r.component)) continue;
+      await saveHouseRule(null, { ...r, rulesetId: defaultSetId() }, "Starter house rule");
+    }
+    toast("Starter house rules added.");
+  } catch (e) { fail(e); }
+}
+
+async function mergeIntoDefault(r) {
+  const base = r.replaces ? state.rules.find((x) => x.id === r.replaces) : null;
+  const msg = base
+    ? `"${base.title}" in Default is replaced by this version for everyone. The old Default text stays in its history. This rule is then archived in "${rulesetName(r.rulesetId)}".`
+    : `This rule moves to Default, so every game in ${house().name} follows it, not only "${rulesetName(r.rulesetId)}".`;
+  if (!(await confirmBox("Merge into Default?", msg, "Merge"))) return;
+  try {
+    const from = rulesetName(r.rulesetId);
+    if (base) {
+      await saveHouseRule(base.id, { title: r.title, body: r.body, refs: r.refs, tags: r.tags, status: "active" }, `Merged from set "${from}"`);
+      await saveHouseRule(r.id, { ...r, status: "archived" }, "Merged into Default");
+    } else {
+      await saveHouseRule(r.id, { ...r, status: "active" }, `Merged into Default from set "${from}"`, { rulesetId: defaultSetId(), replaces: null });
+    }
+    toast("Merged into Default.");
+  } catch (e) { fail(e); }
+}
+
+// Copy one rule or a whole set into another house where you're an admin.
+async function copyTargetsDialog(title, intro, allowDefault = true) {
+  const targets = state.houses.filter((x) => isHouseAdmin(x) && x.id !== state.houseId);
+  if (!targets.length) { toast("You need to be an admin of another house to copy into it.", true); return null; }
+  const hs = h("select", {}, targets.map((x) => h("option", { value: x.id }, x.name)));
+  const ss = h("select", {});
+  const newName = h("input", { type: "text", maxlength: 60, placeholder: "Name of the new set" });
+  const fillSets = async () => {
+    const sets = (await getDocs(query(collection(db, "houses", hs.value, "rulesets"), where("game", "==", state.gameId)))).docs.map((d) => ({ id: d.id, ...d.data() }));
+    ss.replaceChildren(...[
+      allowDefault ? h("option", { value: defaultSetId() }, "Default") : null,
+      ...sets.filter((s) => s.id !== defaultSetId()).map((s) => h("option", { value: s.id }, s.name)),
+      h("option", { value: "__new" }, "+ New set"),
+    ].filter(Boolean));
+    newName.parentElement.hidden = ss.value !== "__new";
+  };
+  ss.addEventListener("change", () => (newName.parentElement.hidden = ss.value !== "__new"));
+  hs.addEventListener("change", fillSets);
+  const body = h("div", { class: "stack" }, h("p", { class: "muted small" }, intro),
+    h("label", {}, "House", hs), h("label", {}, "Into", ss), h("label", { hidden: true }, "New set name", newName));
+  await fillSets();
+  return dialog(title, body, [
+    { label: "Copy", class: "primary", run: () => {
+      if (ss.value === "__new" && !newName.value.trim()) { toast("Name the new set.", true); return false; }
+      return { houseId: hs.value, houseName: hs.selectedOptions[0].textContent, setId: ss.value, newName: newName.value.trim() };
+    } },
+    { label: "Cancel", value: null }]);
+}
+async function resolveTargetSet(t) {
+  if (t.setId !== "__new") return t.setId;
+  return (await addDoc(collection(db, "houses", t.houseId, "rulesets"), {
+    game: state.gameId, name: t.newName, kind: "custom", description: "", copiedFrom: house().name, createdAt: serverTimestamp(), createdBy: uid(),
+  })).id;
+}
+function copyDoc(r, setId) {
+  return {
+    game: state.gameId, rulesetId: setId, title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], status: "active",
+    version: 1, copiedFrom: house().name, lastNote: `Copied from ${house().name}`,
+    createdAt: serverTimestamp(), createdBy: uid(), createdByName: myName(), updatedAt: serverTimestamp(), updatedBy: uid(), updatedByName: myName(),
+  };
+}
+async function copyRuleDialog(r) {
+  const t = await copyTargetsDialog("Copy rule to another house", `A copy of "${r.title}" goes into the other house. After that each house edits its own copy.`);
+  if (!t) return;
+  try {
+    const setId = await resolveTargetSet(t);
+    await addDoc(collection(db, "houses", t.houseId, "houseRules"), copyDoc(r, setId));
+    toast(`Copied to ${t.houseName}.`);
+  } catch (e) { fail(e); }
+}
+async function copySetDialog(setId) {
+  const eff = effectiveRules(setId);
+  if (!eff.length) return toast("This set has no rules to copy.", true);
+  const t = await copyTargetsDialog(`Copy "${rulesetName(setId)}" to another house`,
+    `All ${eff.length} rule(s) players follow in this set are copied, including the ones it takes from Default. After that each house edits its own copy.`);
+  if (!t) return;
+  try {
+    const target = await resolveTargetSet(t);
+    for (const r of eff) await addDoc(collection(db, "houses", t.houseId, "houseRules"), copyDoc(r, target));
+    toast(`Copied ${eff.length} rule(s) to ${t.houseName}.`);
+  } catch (e) { fail(e); }
+}
+
+/* ============================================================ house rules */
+
+async function viewRule(id) {
+  const r = state.rules.find((x) => x.id === id) || (await getDoc(hdoc("houseRules", id))).data();
+  if (!r) return render(h("p", {}, "That house rule doesn't exist."));
+  const admin = isHouseAdmin();
+  const setId = r.rulesetId || defaultSetId();
+  const base = r.replaces ? state.rules.find((x) => x.id === r.replaces) : null;
+  const room = r.sourceRoom ? state.rooms.find((x) => x.id === r.sourceRoom) : null;
+  const histBox = h("div", { class: "stack" }, h("p", { class: "muted small" }, "Loading history…"));
+  render(h("div", { class: "stack" },
+    h("a", { href: `#/sets/${setId}`, class: "small" }, `← ${rulesetName(setId)}`),
+    h("div", { class: "panel stack" },
+      h("div", { class: "spread" }, h("h1", {}, r.title),
+        h("div", { class: "row" },
+          admin ? h("a", { class: "btn", href: `#/rule/${id}/edit` }, "Edit") : null,
+          admin && setId !== defaultSetId() && r.status !== "archived" ? h("button", { onclick: () => mergeIntoDefault({ id, ...r }) }, "Merge into Default") : null,
+          h("button", { onclick: () => copyRuleDialog(r) }, "Copy to another house"),
+          admin ? h("button", { onclick: () => setArchived(id, r, r.status !== "archived") }, r.status === "archived" ? "Restore" : "Archive") : null)),
+      h("div", { class: "row" },
+        h("span", { class: setId === defaultSetId() ? "tag house" : "tag custom" }, `Set: ${rulesetName(setId)}`),
+        (r.tags || []).map((x) => h("span", { class: "tag" }, x)), r.status === "archived" ? h("span", { class: "tag" }, "archived") : null),
+      base ? h("p", { class: "small" }, "In this set it replaces the Default rule ", h("a", { href: `#/rule/${base.id}` }, base.title), ".") : null,
+      h("div", { class: "house-box" }, h("div", { class: "pre" }, r.body)),
+      h("div", {}, h("strong", {}, "Changes these pages: "), refLinks(r.refs) || h("span", { class: "muted" }, "none")),
+      room ? h("div", { class: "small" }, "Decided in: ", h("a", { href: `#/rooms/${room.id}` }, room.title)) : null,
+      r.copiedFrom ? h("div", { class: "small muted" }, `Copied from ${r.copiedFrom}.`) : null,
+      h("p", { class: "muted small" }, `Version ${r.version || 1} · last changed ${fmtDateTime(r.updatedAt)} by ${r.updatedByName || "?"}${r.lastNote ? ` · ${r.lastNote}` : ""}`)),
+    h("div", { class: "panel stack" }, h("h2", {}, "Earlier versions"), histBox)));
+  const snap = await getDocs(hcol("houseRules", id, "history"));
+  const versions = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (b.version || 0) - (a.version || 0));
+  histBox.replaceChildren();
+  append(histBox, versions.length ? versions.map((v) => h("div", { class: "history-entry stack" },
+    h("div", { class: "spread" }, h("strong", {}, `Version ${v.version || "?"}: ${v.title}`),
+      admin ? h("button", { onclick: async () => {
+        if (!(await confirmBox("Restore this version?", `The current text goes into the history, and version ${v.version} becomes the current text again.`, "Restore"))) return;
+        try { await saveHouseRule(id, { title: v.title, body: v.body, refs: v.refs || [], tags: v.tags || [], status: v.status || "active" }, `Restored version ${v.version}`); toast("Restored."); route(); }
+        catch (e) { fail(e); }
+      } }, "Restore") : null),
+    h("div", { class: "muted small" }, `Replaced ${fmtDateTime(v.savedAt)} by ${v.savedByName || "?"}${v.note ? ` · ${v.note}` : ""}`),
+    h("div", { class: "pre small" }, v.body)))
+    : h("p", { class: "muted small" }, "No earlier versions."));
+}
+
+async function setArchived(id, r, archive) {
+  try {
+    await saveHouseRule(id, { ...r, status: archive ? "archived" : "active" }, archive ? "Archived" : "Restored from archive");
+    toast(archive ? "Archived." : "Restored."); route();
+  } catch (e) { fail(e); }
+}
+
+// Creates or updates a house rule in the current house and game. Updates copy the old version into history first.
+async function saveHouseRule(id, data, note = "", extra = {}) {
+  const clean = {
+    title: String(data.title || "").trim().slice(0, 140) || "Untitled house rule",
+    body: String(data.body || "").trim(),
+    refs: data.refs || [],
+    tags: (data.tags || []).map((x) => String(x).trim()).filter(Boolean).slice(0, 10),
+    status: data.status || "active",
+  };
+  const now = serverTimestamp();
+  const who = { updatedAt: now, updatedBy: uid(), updatedByName: myName() };
+  if (!id) {
+    return (await addDoc(hcol("houseRules"), {
+      ...clean, rulesetId: data.rulesetId || defaultSetId(), replaces: data.replaces || null, ...extra,
+      game: state.gameId, version: 1, createdAt: now, createdBy: uid(), createdByName: myName(), ...who, lastNote: note || "Created",
+    })).id;
+  }
+  const ref = hdoc("houseRules", id);
+  const cur = (await getDoc(ref)).data();
+  const batch = writeBatch(db);
+  batch.set(doc(hcol("houseRules", id, "history")), {
+    version: cur.version || 1, title: cur.title, body: cur.body, refs: cur.refs || [], tags: cur.tags || [], status: cur.status || "active",
+    rulesetId: cur.rulesetId || defaultSetId(), savedAt: now, savedBy: uid(), savedByName: myName(), note: note || "",
+  });
+  batch.update(ref, { ...clean, ...extra, version: (cur.version || 1) + 1, ...who, lastNote: note || "" });
+  await batch.commit();
+  return id;
+}
+
+async function viewRuleEdit(id, preset = null) {
+  if (!isHouseAdmin()) return go("#/sets");
+  const r = id ? (await getDoc(hdoc("houseRules", id))).data() : null;
+  const params = parseRoute().params;
+  const replaces = preset?.replaces ?? params.get("replaces") ?? r?.replaces ?? null;
+  const base = replaces ? state.rules.find((x) => x.id === replaces) : null;
+  const sets = rulesetsForGame();
+  const setSel = h("select", { disabled: !!id || !!replaces }, sets.map((s) => h("option", { value: s.id }, s.name)));
+  setSel.value = preset?.rulesetId || r?.rulesetId || params.get("set") || selectedSet();
+  const title = h("input", { type: "text", maxlength: 140, value: preset?.title ?? r?.title ?? base?.title ?? "" });
+  const body = h("textarea", { rows: 10, value: preset?.body ?? r?.body ?? base?.body ?? "" });
+  const refs = h("input", { type: "text", value: refsToText(preset?.refs ?? r?.refs ?? base?.refs) || params.get("refs") || "", placeholder: refsHelp() });
+  const tags = h("input", { type: "text", value: (preset?.tags ?? r?.tags ?? base?.tags ?? []).join(", "), placeholder: "e.g. Federation, Borg, Provisional" });
+  const note = h("input", { type: "text", maxlength: 200, placeholder: "Why the change (optional)" });
+  const refsPreview = h("div", { class: "small" });
+  const upd = () => { refsPreview.replaceChildren(); append(refsPreview, refLinks(parseRefs(refs.value)) || h("span", { class: "muted" }, "No pages recognised yet.")); };
+  refs.addEventListener("input", upd); upd();
+  const back = preset?.back || (id ? `#/rule/${id}` : `#/sets/${setSel.value}`);
+  render(h("div", { class: "stack" },
+    h("a", { href: back, class: "small" }, "← Back"),
+    h("form", { class: "panel stack", onsubmit: async (e) => {
+      e.preventDefault();
+      if (!title.value.trim() || !body.value.trim()) return toast("Give the house rule a title and text.", true);
+      try {
+        const newId = await saveHouseRule(id, {
+          title: title.value, body: body.value, refs: parseRefs(refs.value), tags: tags.value.split(","),
+          status: r?.status || "active", rulesetId: setSel.value, replaces,
+        }, note.value.trim() || (replaces && !id ? `Changes "${base?.title}" in this set` : ""), preset?.extra || {});
+        if (preset?.after) await preset.after(newId);
+        toast("House rule saved.");
+        go(preset?.back || `#/rule/${newId}`);
+      } catch (err) { fail(err); }
+    } },
+      h("h1", {}, id ? "Edit house rule" : replaces ? `Change "${base?.title || "rule"}" in a custom set` : "New house rule"),
+      base && !id ? h("p", { class: "muted small" }, "Default keeps its version. Games using this set follow your version instead.") : null,
+      h("label", {}, "Rule set", setSel),
+      h("label", {}, "Title", title),
+      h("label", {}, "Our rule (this is what players follow)", body),
+      h("label", {}, "Official pages it changes", refs), refsPreview,
+      h("label", {}, "Tags, separated by commas", tags),
+      id ? h("label", {}, "Change note", note) : null,
+      h("div", { class: "row" }, h("button", { class: "house", type: "submit" }, "Save house rule")))));
+}
+
+/* ================================================================== rooms */
+
+const isLive = (r) => r?.status === "live";
+const inRoom = (r) => !!r && (r.hostUid === uid() || (r.participants || []).includes(uid()) || (r.guests || []).includes(uid()));
+const canRun = (r) => isLive(r) && (isHouseAdmin() || inRoom(r));
+
+function viewRoomList() {
+  const live = state.rooms.filter(isLive);
+  const past = state.rooms.filter((r) => !isLive(r));
+  const roomRow = (r) => h("div", { class: "item spread" },
+    h("div", { class: "stack-tight" },
+      h("a", { class: "title", href: `#/rooms/${r.id}` }, r.title || "Game"),
+      h("div", { class: "muted small" }, isLive(r) ? `Host ${r.hostName || "?"} · started ${fmtTime(r.startedAt)} · rules: ${rulesetName(r.rulesetId)}`
+        : `${fmtDate(r.date)}${winnersText(r) ? ` · won by ${winnersText(r)}` : ""}`),
+      (r.players || []).length ? h("div", { class: "small" }, (r.players || []).map((p) => (p.civ ? `${playerLabel(p)} (${p.civ})` : playerLabel(p))).join(", ")) : null),
+    isLive(r) ? (inRoom(r) ? h("a", { class: "btn", href: `#/rooms/${r.id}` }, "Open") : h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join")) : null);
+  render(h("div", { class: "stack" },
+    h("div", { class: "spread" }, h("h1", {}, `Game rooms: ${house().name}`), h("button", { class: "primary", onclick: () => newRoomDialog() }, "Open a game room")),
+    h("p", { class: "muted" }, `${game().name}. One phone can run the whole table: the host adds players by name and nobody else has to log in. Members of ${house().name} can also join from their own phone.`),
+    h("div", { class: "panel stack" }, h("h2", {}, "Open now"), live.length ? h("div", { class: "list" }, live.map(roomRow)) : h("p", { class: "muted" }, "No game running right now.")),
+    h("div", { class: "panel stack" }, h("h2", {}, "Finished games"), past.length ? h("div", { class: "list" }, past.map(roomRow)) : h("p", { class: "muted" }, "None yet."))));
+}
+
+function winnersText(r) {
+  const ids = r.result?.winners || [];
+  return (r.players || []).filter((p) => ids.includes(p.playerId)).map(playerLabel).join(" & ");
+}
+
+async function playerFor(name, withUid = null) {
+  const clean = name.trim().slice(0, 60);
+  let p = withUid ? state.players.find((x) => x.uid === withUid) : null;
+  p ||= state.players.find((x) => x.name.toLowerCase() === clean.toLowerCase() && (!withUid || !x.uid || x.uid === withUid));
+  if (p) {
+    if (withUid && !p.uid) { await updateDoc(hdoc("players", p.id), { uid: withUid }); p.uid = withUid; }
+    return p;
+  }
+  const ref = await addDoc(hcol("players"), { name: clean, ...(withUid ? { uid: withUid } : {}), createdAt: serverTimestamp(), createdBy: uid() });
+  const np = { id: ref.id, name: clean, ...(withUid ? { uid: withUid } : {}) };
+  state.players.push(np);
+  return np;
+}
+
+function setChooser() {
+  const sel = h("select", {}, rulesetsForGame().map((s) => h("option", { value: s.id }, s.name)));
+  sel.value = selectedSet();
+  return sel;
+}
+// Add-ons ticked when opening a room: this phone's saved choice, else the house default, else base game only.
+function roomDefaultIds() {
+  const owned = houseOwnedIds();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(`roomAddons:${state.houseId}:${state.gameId}`) || "null"); } catch {}
+  if (!Array.isArray(saved)) saved = house()?.roomDefaults?.[state.gameId];
+  if (!Array.isArray(saved)) saved = [];
+  return owned.filter((id) => compById(id)?.base || saved.includes(id));
+}
+async function saveRoomDefault(ids) {
+  try { localStorage.setItem(`roomAddons:${state.houseId}:${state.gameId}`, JSON.stringify(ids)); } catch {}
+  if (isHouseAdmin()) {
+    try { localStorage.removeItem(`roomAddons:${state.houseId}:${state.gameId}`); } catch {}
+    await updateDoc(doc(db, "houses", state.houseId), { [`roomDefaults.${state.gameId}`]: ids });
+  }
+}
+
+async function createRoom(title, rulesetId, players = [], comps = roomDefaultIds()) {
+  return (await addDoc(hcol("rooms"), {
+    game: state.gameId, title, date: today(), status: "live", rulesetId, guestCode: randomCode(), components: comps,
+    hostUid: uid(), hostName: myName(), participants: [], guests: [], players, notes: "",
+    startedAt: serverTimestamp(), createdAt: serverTimestamp(),
+  })).id;
+}
+
+async function newRoomDialog() {
+  const title = h("input", { type: "text", maxlength: 120, value: `${game().short || game().name} – ${fmtDate(new Date())}` });
+  const sets = setChooser();
+  const meToo = h("input", { type: "checkbox", checked: true });
+  const owned = houseOwnedIds();
+  const comps = components().length ? componentChecklist(roomDefaultIds(), { only: owned }) : null;
+  const remember = h("input", { type: "checkbox" });
+  const id = await dialog("Open a game room", h("div", { class: "stack" },
+    h("label", {}, "Name", title),
+    h("label", {}, "House rules to use", sets),
+    comps ? h("div", { class: "stack-tight" },
+      h("span", { class: "small muted" }, "Add-ons in this game (tick what you're playing with)"), comps,
+      h("label", { class: "row small" }, remember, h("span", {}, isHouseAdmin() ? "Use this choice as the default for new rooms in this house" : "Use this choice as my default on this phone"))) : null,
+    h("label", { class: "row" }, meToo, h("span", {}, "I'm playing too (add me as a player)")),
+    h("p", { class: "muted small" }, "You can add the other players inside the room.")), [
+    { label: "Open room", class: "primary", run: async () => {
+      try {
+        const players = [];
+        if (meToo.checked) { const me = await playerFor(myName(), uid()); players.push({ playerId: me.id, name: me.name, civ: "" }); }
+        const chosen = comps ? comps.value() : houseOwnedIds();
+        if (comps && remember.checked) await saveRoomDefault(chosen);
+        return await createRoom(title.value.trim() || game().name, sets.value, players, chosen);
+      } catch (e) { fail(e); return false; }
+    } },
+    { label: "Cancel", value: null }]);
+  if (id) { setActiveRoom(id); go(`#/rooms/${id}`); }
+}
+
+async function joinRoom(r) {
+  try {
+    const me = await playerFor(myName(), uid());
+    const players = [...(r.players || [])];
+    if (!players.some((p) => p.playerId === me.id)) players.push({ playerId: me.id, name: me.name, civ: "" });
+    await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players });
+    setActiveRoom(r.id);
+    toast("Joined."); go(`#/rooms/${r.id}`);
+  } catch (e) { fail(e); }
+}
+
+async function viewRoom(id) {
+  const box = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
+  render(h("div", { class: "stack" }, isGuest() ? null : h("a", { href: "#/rooms", class: "small" }, "← All game rooms"), box));
+  let room = null, decisions = [];
+  const draw = () => {
+    if (document.querySelector(".dialog-bg")) return;
+    const a = document.activeElement;
+    if (a && box.contains(a) && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName)) return;
+    box.replaceChildren();
+    if (!room) return append(box, h("p", {}, "That game room doesn't exist."));
+    append(box, roomContent(room, decisions));
+  };
+  state.viewSubs.push(onSnapshot(hdoc("rooms", id), (s) => {
+    room = s.exists() ? { id, ...s.data() } : null;
+    if (room && isLive(room) && inRoom(room) && state.activeRoomId !== id) setActiveRoom(id);
+    draw();
+  }, fail));
+  state.viewSubs.push(onSnapshot(hcol("rooms", id, "decisions"), (s) => {
+    decisions = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0));
+    draw();
+  }, fail));
+}
+
+function roomContent(r, decisions) {
+  const live = isLive(r);
+  const run = canRun(r);
+  const open = decisions.filter((d) => ["later", "requested"].includes(d.status)).length;
+  return [
+    h("div", { class: "panel stack" },
+      h("div", { class: "spread" }, h("h1", {}, r.title),
+        h("span", { class: `tag ${live ? "live" : ""}` }, live ? "live" : `finished ${fmtDate(r.endedAt || r.date)}`)),
+      h("div", { class: "muted small" }, `${game()?.name || ""} · ${house().name} · host ${r.hostName || "?"} · started ${fmtDateTime(r.startedAt)}`),
+      h("div", { class: "small" }, "House rules: ", isGuest() ? rulesetName(r.rulesetId) : h("a", { href: `#/sets/${r.rulesetId || defaultSetId()}` }, rulesetName(r.rulesetId))),
+      Array.isArray(r.components) && components().length ? h("div", { class: "small" }, "Add-ons: ", componentNames(r.components).join(", ") || "base game only") : null,
+      playersBlock(r),
+      live && !inRoom(r) ? h("div", {}, h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join this room")) : null,
+      run && isGuest() ? h("div", { class: "table-buttons two" },
+        h("a", { class: "btn big", href: "#/rules" }, "Search rules"),
+        h("button", { class: "big primary", onclick: () => logDecisionDialog(r) }, "Log a decision")) : null,
+      run && !isGuest() ? h("div", { class: "table-buttons" },
+        h("a", { class: "btn big", href: "#/rules", onclick: () => setActiveRoom(r.id) }, "Search rules"),
+        h("button", { class: "big primary", onclick: () => logDecisionDialog(r) }, "Log a decision"),
+        h("button", { class: "big", onclick: () => playersDialog(r) }, "Players"),
+        h("button", { class: "big", onclick: () => endGameDialog(r, open) }, "End game")) : null,
+      run && !isGuest() ? guestLinkBlock(r) : null,
+      !live && isGuest() ? h("p", { class: "muted" }, "This game has ended. Thanks for playing!") : null,
+      !live && r.result ? resultBlock(r) : null,
+      !live && isHouseAdmin() ? h("div", { class: "row" },
+        h("button", { onclick: () => endGameDialog(r, open, true) }, "Edit result"),
+        h("button", { onclick: () => updateDoc(hdoc("rooms", r.id), { status: "live" }).then(() => toast("Room reopened.")).catch(fail) }, "Reopen room"),
+        h("button", { class: "danger", onclick: () => deleteRoom(r) }, "Delete room")) : null),
+    h("div", { class: "panel stack" },
+      h("div", { class: "spread" }, h("h2", {}, "Decisions"), open ? h("span", { class: "tag later" }, `${open} to decide after the game`) : null),
+      decisions.length ? decisions.map((d) => decisionCard(r, d)) : h("p", { class: "muted small" }, live ? "Nothing decided yet. Use \"Log a decision\" when a rules question comes up." : "No decisions in this game.")),
+  ];
+}
+
+function guestLinkBlock(r) {
+  const link = `${location.origin}${location.pathname}#/guest/${state.houseId}/${r.id}?c=${r.guestCode || ""}`;
+  return h("details", { class: "guest-link" },
+    h("summary", {}, "Invite guests without an account"),
+    h("div", { class: "stack" },
+      h("p", { class: "small muted" }, "Anyone with this link can type a name and follow this game on their own phone: read the rules and log decisions. They appear as \"Name (Guest Account)\" and their wins aren't counted. The link stops working when the game ends."),
+      h("div", { class: "row" }, h("input", { type: "text", readonly: true, value: link, class: "grow", onfocus: (e) => e.target.select() }),
+        h("button", { onclick: () => navigator.clipboard?.writeText(link).then(() => toast("Guest link copied.")).catch(() => toast("Copy the link by hand.")) }, "Copy")),
+      h("button", { class: "link", onclick: () => updateDoc(hdoc("rooms", r.id), { guestCode: randomCode() }).then(() => toast("New guest link made. The old one no longer works.")).catch(fail) }, "Make a new guest link")));
+}
+
+function playersBlock(r) {
+  const ps = r.players || [];
+  if (!ps.length) return h("p", { class: "muted small" }, "No players added yet.");
+  return h("div", { class: "chips" }, ps.map((p) => h("span", { class: "player-chip" + ((r.result?.winners || []).includes(p.playerId) ? " winner" : "") },
+    playerLabel(p), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : null,
+    r.result?.scores?.[p.playerId] ? h("span", { class: "muted" }, ` · ${r.result.scores[p.playerId]}`) : null)));
+}
+function resultBlock(r) {
+  const w = winnersText(r);
+  return h("div", { class: "result-box" },
+    h("strong", {}, w ? `Winner: ${w}` : "No winner recorded"),
+    r.result?.how ? h("span", { class: "muted" }, ` · ${r.result.how}`) : null,
+    r.result?.note ? h("div", { class: "small pre" }, r.result.note) : null);
+}
+
+async function playersDialog(r) {
+  const list = (r.players || []).map((p) => ({ ...p }));
+  const civList = h("datalist", { id: "civ-options" }, civsInUse(Array.isArray(r.components) ? r.components : houseOwnedIds()).map((c) => h("option", { value: c })));
+  const rosterList = h("datalist", { id: "roster-options" }, state.players.map((p) => h("option", { value: p.name })));
+  const rows = h("div", { class: "stack" });
+  const drawRows = () => {
+    rows.replaceChildren();
+    append(rows, list.length ? list.map((p, i) => {
+      const civ = h("input", { type: "text", value: p.civ || "", list: "civ-options", placeholder: "Civilization / faction", oninput: () => (p.civ = civ.value.trim()) });
+      return h("div", { class: "row" }, h("strong", { class: "grow" }, playerLabel(p)), h("div", { class: "grow" }, civ),
+        h("button", { class: "danger", type: "button", onclick: () => { list.splice(i, 1); drawRows(); } }, "Remove"));
+    }) : h("p", { class: "muted small" }, "No players yet."));
+  };
+  const newName = h("input", { type: "text", maxlength: 60, list: "roster-options", placeholder: "Name (pick or type a new one)" });
+  const newCiv = h("input", { type: "text", list: "civ-options", placeholder: "Civilization / faction" });
+  const add = async () => {
+    const n = newName.value.trim();
+    if (!n) return;
+    try {
+      const p = await playerFor(n);
+      if (list.some((x) => x.playerId === p.id)) return toast(`${p.name} is already in this game.`);
+      list.push({ playerId: p.id, name: p.name, civ: newCiv.value.trim() });
+      newName.value = ""; newCiv.value = ""; drawRows(); newName.focus();
+    } catch (e) { fail(e); }
+  };
+  newName.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  drawRows();
+  await dialog("Players", h("div", { class: "stack" }, civList, rosterList, rows,
+    h("h3", {}, "Add a player"),
+    h("div", { class: "row" }, h("div", { class: "grow" }, newName), h("div", { class: "grow" }, newCiv), h("button", { type: "button", onclick: add }, "Add")),
+    h("p", { class: "muted small" }, `Players don't need an account. Names are remembered in ${house().name} and used for the win count.`)), [
+    { label: "Save players", class: "primary", run: async () => {
+      if (newName.value.trim()) await add();
+      try { await updateDoc(hdoc("rooms", r.id), { players: list }); toast("Players saved."); return true; } catch (e) { fail(e); return false; }
+    } },
+    { label: "Cancel", value: null }]);
+}
+
+async function endGameDialog(r, openCount, editing = false) {
+  const ps = r.players || [];
+  const res = r.result || {};
+  const rows = ps.map((p) => ({
+    p,
+    win: h("input", { type: "checkbox", checked: (res.winners || []).includes(p.playerId) }),
+    score: h("input", { type: "text", maxlength: 20, value: res.scores?.[p.playerId] ?? "", placeholder: "Score (optional)" }),
+  }));
+  const howOpts = victoryOptions(Array.isArray(r.components) ? r.components : houseOwnedIds());
+  const how = howOpts.length ? h("select", {}, h("option", { value: "" }, "How did they win? (optional)"), howOpts.map((v) => h("option", { value: v }, v)))
+    : h("input", { type: "text", maxlength: 60, placeholder: "How did they win? (optional)" });
+  how.value = res.how || "";
+  const note = h("textarea", { rows: 2, value: res.note || "", placeholder: "Anything to remember about this game (optional)" });
+  const ok = await dialog(editing ? "Edit result" : "End game", h("div", { class: "stack" },
+    ps.length ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Won"), h("th", {}, "Score"))),
+      h("tbody", {}, rows.map((x) => h("tr", {}, h("td", {}, playerLabel(x.p), x.p.civ ? h("span", { class: "muted small" }, ` (${x.p.civ})`) : null), h("td", {}, x.win), h("td", {}, x.score)))))
+      : h("p", { class: "muted" }, "No players were added, so no winner can be recorded."),
+    how, note,
+    !editing && openCount ? h("p", { class: "small" }, `${openCount} decision(s) are marked "decide after the game". They'll wait in the To decide list.`) : null,
+    !editing ? h("p", { class: "muted small" }, "After ending, the room becomes read-only. A house admin can reopen it.") : null), [
+    { label: editing ? "Save result" : "End game", class: "primary", run: async () => {
+      const scores = {};
+      rows.forEach((x) => { if (x.score.value.trim()) scores[x.p.playerId] = x.score.value.trim(); });
+      const result = { winners: rows.filter((x) => x.win.checked).map((x) => x.p.playerId), scores, how: how.value.trim(), note: note.value.trim() };
+      try {
+        await updateDoc(hdoc("rooms", r.id), editing ? { result } : { result, status: "ended", endedAt: serverTimestamp(), endedByName: myName() });
+        return true;
+      } catch (e) { fail(e); return false; }
+    } },
+    { label: "Cancel", value: null }]);
+  if (ok && !editing) { if (state.activeRoomId === r.id) setActiveRoom(""); toast("Game ended. Result saved."); }
+}
+
+async function deleteRoom(r) {
+  if (!(await confirmBox("Delete this game room?", "The room, its result and its decisions are deleted. House rules made from it stay.", "Delete", true))) return;
+  try {
+    const ds = await getDocs(hcol("rooms", r.id, "decisions"));
+    const batch = writeBatch(db);
+    ds.docs.forEach((d) => batch.delete(d.ref));
+    batch.delete(hdoc("rooms", r.id));
+    await batch.commit();
+    if (state.activeRoomId === r.id) setActiveRoom("");
+    toast("Room deleted."); go("#/rooms");
+  } catch (e) { fail(e); }
+}
+
+/* ============================================================== decisions */
+
+async function logDecisionDialog(room, refs = [], presetText = "") {
+  const live = state.rooms.filter((r) => isLive(r) && canRun(r));
+  let r = room || activeRoom();
+  if (r && !canRun(r)) r = null;
+  const roomSel = h("select", {}, live.map((x) => h("option", { value: x.id }, x.title)), isGuest() ? null : h("option", { value: "__new" }, "+ Open a new game room"));
+  if (r) roomSel.value = r.id;
+  const raised = h("select", {});
+  const setNote = h("p", { class: "muted small" });
+  const fillRoom = () => {
+    const rr = state.rooms.find((x) => x.id === roomSel.value);
+    raised.replaceChildren(h("option", { value: "" }, "Who raised it? (optional)"), ...(rr?.players || []).map((p) => h("option", { value: playerLabel(p) }, playerLabel(p))));
+    setNote.textContent = `A house rule made here goes into the set "${rulesetName(rr?.rulesetId || selectedSet())}".`;
+  };
+  roomSel.addEventListener("change", fillRoom); fillRoom();
+  const text = h("textarea", { rows: 4, value: presetText, placeholder: "What did you decide? e.g. 'Hunter Killer auto-hits also apply against Starbases.'" });
+  const refsIn = h("input", { type: "text", value: refsToText(refs), placeholder: refsHelp() });
+  const choice = (val, label, help, checked = false) => h("label", { class: "choice" },
+    h("input", { type: "radio", name: "dstatus", value: val, checked }), h("span", {}, h("strong", {}, label), h("span", { class: "muted small block" }, help)));
+  const houseTitle = h("input", { type: "text", maxlength: 140, placeholder: "House rule title" });
+  const choices = h("div", { class: "stack-tight" },
+    choice("game", "Only for this game", "Applies until the game ends.", true),
+    choice("later", "Decide after the game", "Use it for now; it goes to the To decide list."),
+    isHouseAdmin() ? choice("house", "Make it a house rule now", `Permanent for ${house().name}.`)
+      : choice("requested", "Ask an admin to make it a house rule", "Applies tonight; a house admin decides later."));
+  const titleWrap = h("label", { hidden: true }, "House rule title", houseTitle);
+  choices.addEventListener("change", () => { titleWrap.hidden = choices.querySelector("input:checked")?.value !== "house"; });
+  const done = await dialog("Log a decision", h("div", { class: "stack" },
+    h("label", {}, "Game room", roomSel),
+    text, h("label", {}, "Raised by", raised), h("label", {}, "Rule pages it's about (optional)", refsIn),
+    choices, titleWrap, isHouseAdmin() ? setNote : null), [
+    { label: "Save decision", class: "primary", run: async () => {
+      if (!text.value.trim()) { toast("Write the decision first.", true); return false; }
+      const status = choices.querySelector("input:checked")?.value || "game";
+      try {
+        let roomId = roomSel.value;
+        if (roomId === "__new") roomId = await createRoom(`${game().short || game().name} – ${fmtDate(new Date())}`, selectedSet());
+        const rr = state.rooms.find((x) => x.id === roomId);
+        const parsed = parseRefs(refsIn.value);
+        let houseRuleId = null;
+        if (status === "house") {
+          houseRuleId = await saveHouseRule(null, {
+            title: houseTitle.value.trim() || text.value.trim().split(/\n|\.\s/)[0].slice(0, 80), body: text.value, refs: parsed,
+            rulesetId: rr?.rulesetId || selectedSet(),
+          }, "Made in a game room", { sourceRoom: roomId });
+        }
+        await addDoc(hcol("rooms", roomId, "decisions"), {
+          text: text.value.trim().slice(0, 4000), refs: parsed, raisedBy: raised.value || "", status,
+          ...(houseRuleId ? { houseRuleId } : {}),
+          createdBy: uid(), createdByName: myDisplayName(), createdAt: serverTimestamp(),
+        });
+        if (state.activeRoomId !== roomId) setActiveRoom(roomId);
+        return roomId;
+      } catch (e) { fail(e); return false; }
+    } },
+    { label: "Cancel", value: null }]);
+  if (done) toast("Decision saved.");
+}
+
+function decisionCard(r, d) {
+  const dref = hdoc("rooms", r.id, "decisions", d.id);
+  const linked = d.houseRuleId ? state.rules.find((x) => x.id === d.houseRuleId) : null;
+  const open = ["later", "requested", "game"].includes(d.status);
+  const admin = isHouseAdmin();
+  const setStatus = (s) => updateDoc(dref, { status: s }).then(() => { if (parseRoute().name === "decide") route(); }).catch(fail);
+  return h("div", { class: "decision stack" },
+    h("div", { class: "spread" },
+      h("span", { class: `tag ${STATUS[d.status]?.cls || ""}` }, STATUS[d.status]?.label || d.status),
+      h("span", { class: "muted small" }, `${d.raisedBy ? `raised by ${d.raisedBy} · ` : ""}logged by ${d.createdByName || "?"} · ${fmtTime(d.createdAt)}`)),
+    h("div", { class: "pre" }, d.text),
+    refLinks(d.refs),
+    linked ? h("div", { class: "small" }, "House rule: ", h("a", { href: `#/rule/${linked.id}` }, linked.title), ` (${rulesetName(linked.rulesetId)})`) : null,
+    h("div", { class: "row" },
+      admin && open ? h("button", { class: "house", onclick: () => decisionToHouseRule(r, d) }, "Make house rule") : null,
+      admin && open && state.rules.length ? h("button", { onclick: () => mergeDecision(r, d) }, "Add to a house rule") : null,
+      admin && ["later", "requested"].includes(d.status) ? h("button", { onclick: () => setStatus("game") }, "Keep for that game only") : null,
+      admin && ["later", "requested"].includes(d.status) ? h("button", { onclick: () => setStatus("dismissed") }, "Dismiss") : null,
+      !admin && !isGuest() && canRun(r) && d.status === "game" ? h("button", { onclick: () => setStatus("requested") }, "Ask to make it a house rule") : null,
+      !admin && !isGuest() && canRun(r) && d.status === "game" ? h("button", { onclick: () => setStatus("later") }, "Decide after the game") : null,
+      admin && d.status === "dismissed" ? h("button", { onclick: () => setStatus("later") }, "Reopen") : null,
+      (admin || (canRun(r) && d.status !== "house" && (!isGuest() || d.createdBy === uid()))) ? h("button", { class: "danger", onclick: async () => {
+        if (await confirmBox("Delete decision?", "This removes the decision from the game. House rules are not affected.", "Delete", true)) deleteDoc(dref).catch(fail);
+      } }, "Delete") : null));
+}
+
+function decisionToHouseRule(r, d) {
+  stopListeners(state.viewSubs);
+  const back = parseRoute().name === "decide" ? "#/decide" : `#/rooms/${r.id}`;
+  viewRuleEdit(null, {
+    title: d.text.split(/\n|\.\s/)[0].slice(0, 80), body: d.text, refs: d.refs || [], tags: [], back,
+    rulesetId: r.rulesetId || defaultSetId(), extra: { sourceRoom: r.id },
+    after: (newId) => updateDoc(hdoc("rooms", r.id, "decisions", d.id), { status: "house", houseRuleId: newId }),
+  });
+}
+
+async function mergeDecision(r, d) {
+  const eff = effectiveRules(r.rulesetId || defaultSetId());
+  const sel = h("select", {}, eff.map((x) => h("option", { value: x.id }, `${x.title} (${rulesetName(x.rulesetId)})`)));
+  const targetId = await dialog("Add to an existing house rule", h("div", { class: "stack" },
+    h("p", { class: "small muted" }, "The decision is added to the end of the house rule's text. You can tidy the wording afterwards."),
+    h("label", {}, "House rule", sel)), [{ label: "Add", class: "house", run: () => sel.value }, { label: "Cancel", value: null }]);
+  if (!targetId) return;
+  try {
+    const cur = (await getDoc(hdoc("houseRules", targetId))).data();
+    const refs = [...(cur.refs || [])];
+    for (const x of d.refs || []) if (!refs.some((y) => y.book === x.book && y.page === x.page)) refs.push(x);
+    await saveHouseRule(targetId, { ...cur, body: `${cur.body}\n\n${d.text}`, refs }, "Added a decision from a game room");
+    await updateDoc(hdoc("rooms", r.id, "decisions", d.id), { status: "house", houseRuleId: targetId });
+    toast("Added to the house rule.");
+    if (parseRoute().name === "decide") route();
+  } catch (e) { fail(e); }
+}
+
+async function viewDecide() {
+  render(h("div", { class: "stack" }, h("h1", {}, "To decide"), h("p", { class: "muted" }, "Loading…")));
+  const items = [];
+  for (const r of state.rooms) {
+    const s = await getDocs(query(hcol("rooms", r.id, "decisions"), where("status", "in", ["later", "requested"])));
+    s.docs.forEach((d) => items.push({ r, d: { id: d.id, ...d.data() } }));
+  }
+  if (parseRoute().name !== "decide") return;
+  render(h("div", { class: "stack" },
+    h("h1", {}, `To decide: ${house().name}`),
+    h("p", { class: "muted" }, isHouseAdmin()
+      ? `Decisions put off until after the game, or that someone asked to become a house rule. A house rule made here goes into the set the game used.`
+      : "Decisions waiting for a house admin. They still applied in the game they were made in."),
+    items.length ? items.map(({ r, d }) => h("div", { class: "panel stack" },
+      h("div", { class: "small" }, "From ", h("a", { href: `#/rooms/${r.id}` }, r.title), ` · ${fmtDate(r.date)} · set: ${rulesetName(r.rulesetId)}`),
+      decisionCard(r, d)))
+      : h("div", { class: "panel" }, h("p", { class: "muted" }, "Nothing waiting."))));
+}
+
+
+/* ============================================================ AI assistant */
+
+const chat = { key: "", turns: [] }; // kept while the app is open, per house + game
+function chatTurns() {
+  const k = `${state.houseId}:${state.gameId}:${selectedSet()}`;
+  if (chat.key !== k) { chat.key = k; chat.turns = []; }
+  return chat.turns;
+}
+
+// Step 1: the AI picks the pages to read from a list of page headings (works for questions in any language).
+async function pickPages(model, question, history) {
+  const index = state.pages.filter((p) => pageInUse(p)).map((p) => `${p.key} | ${bookById(p.book)?.short || p.book} p.${p.page} | ${p.headings.slice(0, 8).join("; ")}`).join("\n");
+  const prompt = `You help players find rules in the board game "${game().name}".
+Below is an index of the rulebook pages: page id | book and page | headings on that page.
+Pick the pages most likely to answer the question. Also give English search keywords for it.
+Earlier in this conversation: ${history || "(nothing)"}
+Question: ${question}
+
+Reply with JSON only: {"pages": ["page id", ...up to 6], "keywords": ["word", ...up to 8]}
+
+INDEX
+${index}`;
+  const out = await model.json(prompt);
+  return { pages: Array.isArray(out.pages) ? out.pages.map(String) : [], keywords: Array.isArray(out.keywords) ? out.keywords.map(String) : [] };
+}
+
+async function answerQuestion(question) {
+  const model = await loadAI(fbApp, AI_MODEL);
+  await loadPages();
+  const turns = chatTurns();
+  const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
+  const pick = await pickPages(model, question, history);
+  const byKey = Object.fromEntries(state.pages.map((p) => [p.key, p]));
+  const chosen = [];
+  for (const k of pick.pages) if (byKey[k] && !chosen.includes(byKey[k])) chosen.push(byKey[k]);
+  const setId = selectedSet();
+  for (const p of searchPages(pick.keywords.join(" "), "", rulesByPage(setId), state.pages.filter((x) => pageInUse(x))).slice(0, 8)) {
+    if (chosen.length >= 8) break;
+    if (!chosen.includes(p)) chosen.push(p);
+  }
+  const rules = effectiveRules(setId);
+  const decisions = state.activeDecisions.filter((d) => !["dismissed", "house"].includes(d.status));
+  const prompt = `You are the rules assistant for the board game "${game().name}" in the group "${house().name}".
+Answer the player's question using ONLY the material below. House rules override the official text; tonight's decisions override both for this game only.
+If the material doesn't settle the question, say so plainly and suggest what the group could decide. Never invent rules.
+${components().length ? `This group plays with: base game${componentNames(activeComponentIds()).length ? `, ${componentNames(activeComponentIds()).join(", ")}` : ""}. Factions in play: ${civsInUse().join(", ")}. Ignore rules that only matter for factions or add-ons not listed, unless the question asks about them.` : ""}
+Reply in the same language as the question. Keep it short and practical.
+Refer to pages by their page id in square brackets, e.g. [core-28].
+
+Earlier in this conversation:
+${history || "(nothing)"}
+
+QUESTION: ${question}
+
+HOUSE RULES (set "${rulesetName(setId)}"):
+${rules.length ? rules.map((r) => `- ${r.title}: ${r.body.replace(/\s+/g, " ")} (pages: ${(r.refs || []).map(pageKey).join(", ") || "none"})`).join("\n") : "(none)"}
+
+TONIGHT'S DECISIONS:
+${decisions.length ? decisions.map((d) => `- ${d.text.replace(/\s+/g, " ")}`).join("\n") : "(none)"}
+
+OFFICIAL RULE PAGES:
+${chosen.map((p) => `=== [${p.key}] ${bookById(p.book)?.title || p.book}, page ${p.page}\n${p.text.slice(0, 4500)}`).join("\n\n")}
+
+Reply with JSON only:
+{"answer": "your answer",
+ "pages": ["page ids you relied on"],
+ "houseRulesUsed": ["titles of house rules you relied on"],
+ "unclear": true or false (true if the rules don't clearly settle it),
+ "suggestedRuling": "if unclear: one sentence the group could adopt as a ruling; otherwise empty"}`;
+  const out = await model.json(prompt);
+  const refs = (Array.isArray(out.pages) ? out.pages : []).map((k) => byKey[String(k).replace(/[[\]]/g, "")]).filter(Boolean).map((p) => ({ book: p.book, page: p.page }));
+  return { answer: String(out.answer || "").trim() || "(No answer.)", refs, houseRulesUsed: out.houseRulesUsed || [], unclear: !!out.unclear, suggestedRuling: String(out.suggestedRuling || "").trim(), read: chosen.map((p) => ({ book: p.book, page: p.page })) };
+}
+
+// Shows "[core-28]" style references as links to the page.
+function linkify(text) {
+  const parts = text.split(/(\[[a-z0-9]+-\d{2,3}\])/gi);
+  return parts.map((part) => {
+    const m = part.match(/^\[([a-z0-9]+)-(\d{2,3})\]$/i);
+    if (!m) return part;
+    const ref = { book: m[1].toLowerCase(), page: parseInt(m[2], 10) };
+    return bookById(ref.book) ? h("a", { href: `#/rules/${pageKey(ref)}` }, refLabel(ref)) : part;
+  });
+}
+
+function viewAsk() {
+  if (!AI_ENABLED) return render(h("div", { class: "panel center pad" }, h("p", {}, "The AI assistant isn't switched on for this app.")));
+  const turns = chatTurns();
+  const log = h("div", { class: "chat-log stack" });
+  const input = h("textarea", { rows: 2, placeholder: "Ask about a rule, e.g. \"Can the Federation invade a Borg world?\"" });
+  const send = h("button", { class: "primary" }, "Ask");
+  const drawLog = () => {
+    log.replaceChildren();
+    append(log, turns.length ? turns.map(turnView) : h("p", { class: "muted" }, "Ask anything about the rules. The assistant reads the official text, your house rules and tonight's decisions, and shows which pages it used."));
+    log.lastElementChild?.scrollIntoView({ block: "nearest" });
+  };
+  const turnView = (t) => t.role === "user"
+    ? h("div", { class: "bubble user" }, t.text)
+    : h("div", { class: "bubble ai stack" + (t.error ? " error" : "") },
+      h("div", { class: "pre" }, t.pending ? "Reading the rules…" : linkify(t.text)),
+      t.refs?.length ? h("div", { class: "small" }, "Pages: ", refLinks(t.refs)) : null,
+      t.houseRulesUsed?.length ? h("div", { class: "small" }, "House rules used: ", t.houseRulesUsed.join(", ")) : null,
+      t.unclear ? h("div", { class: "notice small" }, "The rules don't clearly settle this.", t.suggestedRuling ? [h("br"), h("strong", {}, "Possible ruling: "), t.suggestedRuling] : null) : null,
+      !t.pending && !t.error ? h("div", { class: "row" },
+        (activeRoom() || !isGuest()) ? h("button", { class: "small-btn", onclick: () => logDecisionDialog(null, t.refs || [], t.suggestedRuling || `${t.question}\n→ ${t.text}`) }, "Log as a decision") : null,
+        !isGuest() && isHouseAdmin() ? h("button", { class: "small-btn", onclick: () => viewRuleEdit(null, {
+          title: (t.suggestedRuling || t.question).slice(0, 80), body: t.suggestedRuling || t.text, refs: t.refs || [], tags: [], rulesetId: selectedSet(), back: "#/ask",
+        }) }, "Draft a house rule") : null) : null);
+  const ask = async () => {
+    const q = input.value.trim();
+    if (!q) return;
+    input.value = ""; send.disabled = true;
+    turns.push({ role: "user", text: q });
+    const reply = { role: "ai", pending: true, question: q };
+    turns.push(reply); drawLog();
+    try { Object.assign(reply, await answerQuestion(q), { pending: false }); reply.text = reply.answer; }
+    catch (e) {
+      console.error(e);
+      const quota = /quota|429|exhausted/i.test(String(e?.message || e));
+      Object.assign(reply, { pending: false, error: true, text: quota ? "The free AI allowance is used up for now. Try again later (it resets daily)." : `The AI couldn't answer: ${e?.message || e}` });
+    }
+    send.disabled = false; drawLog(); input.focus();
+  };
+  send.addEventListener("click", ask);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } });
+  drawLog();
+  render(h("div", { class: "stack ask" },
+    h("div", { class: "spread" }, h("h1", {}, "Ask the rules"),
+      h("span", { class: "muted small" }, `${game().name} · house rules: ${rulesetName(selectedSet())}${activeRoom() ? ` · room: ${activeRoom().title}` : ""}`)),
+    h("div", { class: "panel stack" }, log,
+      h("div", { class: "row" }, h("div", { class: "grow" }, input), send),
+      h("p", { class: "muted small" }, "Answers come from Google Gemini and can be wrong: check the linked pages. Your question and the relevant rule text are sent to Google; on the free tier Google may use them to improve its products, so don't type anything private."),
+      turns.length ? h("button", { class: "link small", onclick: () => { turns.length = 0; drawLog(); } }, "Start a new conversation") : null)));
+  input.focus();
+}
+
+/* ================================================================== stats */
+
+function viewStats() {
+  const rooms = state.rooms.filter((r) => r.status === "ended");
+  const t = {};
+  for (const r of rooms) {
+    for (const p of r.players || []) {
+      if (p.guest) continue;
+      const row = (t[p.playerId] ||= { name: p.name, games: 0, wins: 0, last: null, civs: {} });
+      row.games++;
+      if ((r.result?.winners || []).includes(p.playerId)) { row.wins++; if (p.civ) row.civs[p.civ] = (row.civs[p.civ] || 0) + 1; }
+      const d = toDate(r.endedAt) || (r.date ? new Date(r.date) : null);
+      if (d && (!row.last || d > row.last)) row.last = d;
+    }
+  }
+  for (const [id, row] of Object.entries(t)) { const pl = state.players.find((x) => x.id === id); if (pl) row.name = pl.name; }
+  const rows = Object.values(t).sort((a, b) => b.wins - a.wins || (b.wins / b.games) - (a.wins / a.games) || a.name.localeCompare(b.name));
+  render(h("div", { class: "stack" },
+    h("h1", {}, `Wins: ${house().name}`),
+    h("p", { class: "muted" }, `${game().name} · ${rooms.length} finished game(s). Only games ended with "End game" count. Guest accounts aren't counted.`),
+    h("div", { class: "panel scroll-x" }, rows.length ? h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Wins"), h("th", {}, "Games"), h("th", {}, "Win rate"), h("th", {}, "Won with"), h("th", {}, "Last game"))),
+      h("tbody", {}, rows.map((x) => h("tr", {},
+        h("td", {}, x.name), h("td", {}, h("strong", {}, x.wins)), h("td", {}, x.games),
+        h("td", {}, x.games ? `${Math.round((100 * x.wins) / x.games)}%` : "–"),
+        h("td", { class: "small" }, Object.entries(x.civs).sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} ×${n}`).join(", ")),
+        h("td", { class: "small" }, fmtDate(x.last))))))
+      : h("p", { class: "muted" }, "No finished games yet.")),
+    h("div", { class: "panel stack" }, h("h2", {}, "Recent results"),
+      rooms.length ? h("div", { class: "list" }, rooms.slice(0, 20).map((r) => h("div", { class: "item" },
+        h("a", { class: "title", href: `#/rooms/${r.id}` }, r.title), " ",
+        h("span", { class: "muted small" }, `${fmtDate(r.endedAt || r.date)} · ${winnersText(r) ? `won by ${winnersText(r)}` : "no winner recorded"}`))))
+        : h("p", { class: "muted small" }, "None yet."))));
+}
+
+/* ===================================================== app admin: accounts */
+
+async function viewAccounts() {
+  const snap = await getDocs(collection(db, "users"));
+  const order = ["pending", "admin", "member", "blocked"];
+  const users = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role) || (a.name || "").localeCompare(b.name || ""));
+  const pending = users.filter((u) => u.role === "pending").length;
+  render(h("div", { class: "stack" },
+    h("h1", {}, "Accounts"),
+    h("p", { class: "muted" }, pending ? `${pending} account(s) waiting for approval.` : "Everyone who signs up shows up here for you to approve. Approved people can create houses and join houses they're invited to. \"admin\" here means app admin: approving accounts and importing games."),
+    h("div", { class: "panel scroll-x" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Email"), h("th", {}, "Joined"), h("th", {}, "Account"))),
+      h("tbody", {}, users.map((u) => {
+        const self = u.id === uid();
+        const sel = h("select", { disabled: self, "aria-label": `Account status for ${u.name}`, onchange: async () => {
+          try { await updateDoc(doc(db, "users", u.id), { role: sel.value }); toast(`${u.name}: ${sel.value}.`); } catch (e) { fail(e); sel.value = u.role; }
+        } }, order.map((r) => h("option", { value: r }, r === "member" ? "approved" : r)));
+        sel.value = u.role;
+        return h("tr", {}, h("td", {}, u.name || "?", self ? " (you)" : ""), h("td", { class: "small" }, u.email), h("td", { class: "small" }, fmtDate(u.createdAt)), h("td", {}, sel));
+      }))))));
+}
+
+/* ================================================================== admin */
+
+let importing = false;
+let importMsg = "";
+async function viewAdmin() {
+  const file = h("input", { type: "file", accept: ".json,application/json" });
+  const status = h("p", { class: "small muted" }, importMsg);
+  const counts = {};
+  for (const g of state.games) counts[g.id] = (await getDocs(query(collection(db, "rulePages"), where("game", "==", g.id)))).size;
+  render(h("div", { class: "stack" },
+    h("h1", {}, "Admin"),
+    h("div", { class: "panel stack" },
+      h("h2", {}, "Games and rulebooks"),
+      h("p", { class: "small muted" }, "Official rule text is shared by every house. Each house keeps its own house rules on top."),
+      state.games.length ? h("table", {}, h("tbody", {}, state.games.map((g) => h("tr", {},
+        h("td", {}, h("strong", {}, g.name)), h("td", { class: "small" }, `${counts[g.id] || 0} pages`),
+        h("td", { class: "small muted" }, g.importedAt ? `imported ${fmtDate(g.importedAt)}` : ""),
+        h("td", { class: "small muted" }, g.source || "")))))
+        : h("p", { class: "muted" }, "No games yet."),
+      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. House rules, rooms and results are never touched."),
+      file,
+      h("div", {}, h("button", { class: "primary", onclick: async () => {
+        if (!file.files[0]) return toast("Choose the rules file first.", true);
+        importing = true;
+        try { await importRules(JSON.parse(await file.files[0].text()), (m) => (status.textContent = importMsg = m)); }
+        catch (err) { fail(err); status.textContent = importMsg = ""; }
+        finally { importing = false; }
+        route();
+      } }, "Import")),
+      status),
+    h("div", { class: "panel stack" },
+      h("h2", {}, "Backups"),
+      h("p", { class: "small" }, "Download everything in the houses you belong to: rule sets, house rules with history, game rooms with decisions and results, and player names."),
+      h("div", { class: "row" },
+        h("button", { onclick: () => exportBackup().catch(fail) }, "Download backup"),
+        game() && house() ? h("button", { onclick: exportMarkdown }, `${house().name}: ${game().name} house rules (text)`) : null))));
+}
+
+async function importRules(data, progress) {
+  if (data.format !== "rules-data/2" || !data.game?.id || !Array.isArray(data.pages)) throw new Error("That isn't a rules data file for this app.");
+  const g = data.game;
+  if (!/^[a-z0-9-]{2,30}$/.test(g.id)) throw new Error("The file has an invalid game id.");
+  progress("Saving game…");
+  await setDoc(doc(db, "games", g.id), {
+    name: g.name, short: g.short || g.name, books: g.books || [], civs: g.civs || [], victoryTypes: g.victoryTypes || [],
+    components: g.components || [],
+    starterRules: (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) })),
+    source: data.source || "", importedAt: serverTimestamp(), importedByName: myName(), pageCount: data.pages.length,
+  });
+  const old = await getDocs(query(collection(db, "rulePages"), where("game", "==", g.id)));
+  const keep = new Set(data.pages.map((p) => `${g.id}__${pageKey(p)}`));
+  const ops = [
+    ...data.pages.map((p) => (b) => b.set(doc(db, "rulePages", `${g.id}__${pageKey(p)}`), { game: g.id, book: p.book, page: p.page, headings: p.headings || [], text: p.text || "" })),
+    ...old.docs.filter((d) => !keep.has(d.id)).map((d) => (b) => b.delete(d.ref)),
+  ];
+  for (let i = 0; i < ops.length; i += 400) {
+    const batch = writeBatch(db);
+    ops.slice(i, i + 400).forEach((op) => op(batch));
+    progress(`Saving pages ${i + 1}–${Math.min(i + 400, ops.length)} of ${ops.length}…`);
+    await batch.commit();
+  }
+  if (state.gameId !== g.id) { state.gameId = g.id; localStorage.setItem("gameId", g.id); restartHouse(); }
+  state.pagesFor = null;
+  drawPickers();
+  progress(`Done: ${data.pages.length} pages loaded for ${g.name}.${data.houseRules?.length ? ` Its ${data.houseRules.length} starter house rules can be added from each house's House rules page.` : ""}`);
+  toast("Rules imported.");
+}
+
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function plain(v) {
+  if (v?.toDate) return v.toDate().toISOString();
+  if (Array.isArray(v)) return v.map(plain);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)]));
+  return v;
+}
+async function exportBackup(only = null) {
+  toast("Preparing backup…");
+  const out = { exportedAt: new Date().toISOString(), houses: [] };
+  for (const hs of only ? [only] : state.houses) {
+    const c = (...p) => collection(db, "houses", hs.id, ...p);
+    const entry = { ...plain(hs), rulesets: [], houseRules: [], rooms: [], players: [] };
+    entry.rulesets = (await getDocs(c("rulesets"))).docs.map((d) => plain({ id: d.id, ...d.data() }));
+    entry.players = (await getDocs(c("players"))).docs.map((d) => plain({ id: d.id, ...d.data() }));
+    for (const d of (await getDocs(c("houseRules"))).docs) {
+      const hist = await getDocs(c("houseRules", d.id, "history"));
+      entry.houseRules.push(plain({ id: d.id, ...d.data(), history: hist.docs.map((x) => x.data()) }));
+    }
+    for (const d of (await getDocs(c("rooms"))).docs) {
+      const ds = await getDocs(c("rooms", d.id, "decisions"));
+      entry.rooms.push(plain({ id: d.id, ...d.data(), decisions: ds.docs.map((x) => ({ id: x.id, ...x.data() })) }));
+    }
+    delete entry.inviteCode;
+    out.houses.push(entry);
+  }
+  download(`game-rules-backup-${only ? `${only.name}-`.replace(/[^\w. -]/g, "") : ""}${today()}.json`, JSON.stringify(out, null, 2), "application/json");
+}
+function exportMarkdown() {
+  const lines = [`# ${house().name}: ${game().name} house rules`, "", `Exported ${new Date().toLocaleDateString()}`, ""];
+  for (const s of rulesetsForGame()) {
+    const list = s.id === defaultSetId() ? effectiveRules(s.id) : effectiveRules(s.id).filter((r) => r.origin === "own");
+    if (!list.length) continue;
+    lines.push(`# Set: ${s.name}${s.id === defaultSetId() ? "" : " (on top of Default)"}`, "");
+    for (const r of list) {
+      lines.push(`## ${r.title}`, "", r.body, "", `Pages: ${(r.refs || []).map(refLabel).join(", ") || "none"}`,
+        `Version ${r.version || 1}, changed ${fmtDate(r.updatedAt)} by ${r.updatedByName || "?"}`, "");
+    }
+  }
+  download(`${house().name}-${game().id}-house-rules.md`.replace(/[^\w. -]/g, ""), lines.join("\n"), "text/markdown");
+}
+
+/* ================================================================ offline */
+
+// Rules, house rules and rooms you've already opened stay readable offline (Firestore keeps a copy on the device).
+// Anything saved offline is kept on the phone and sent when the connection is back.
+function drawOffline() {
+  const off = !navigator.onLine;
+  $("offline").hidden = !off;
+  $("offline").textContent = off ? "Offline: you can read what this phone has already loaded. Changes are saved on the phone and sent when you're back online. AI and sign-in need a connection." : "";
+}
+window.addEventListener("online", () => { drawOffline(); toast("Back online. Changes are syncing."); });
+window.addEventListener("offline", drawOffline);
+
+/* ================================================================== start */
+
+document.title = APP_TITLE;
+drawOffline();
+$("brand").textContent = APP_TITLE;
+$("signout").addEventListener("click", async () => {
+  if (isGuest() && !(await confirmBox("Leave the game?", "You'll stop following this game on this phone. Open the guest link again to come back.", "Leave"))) return;
+  signOut(auth);
+});
+
+if (String(firebaseConfig.apiKey || "").startsWith("PASTE")) {
+  render(h("div", { class: "auth-card panel stack" }, h("h1", {}, "Almost there"),
+    h("p", {}, "This copy of the app isn't connected to Firebase yet. Paste your Firebase settings into config.js (see SETUP.md).")));
+} else {
+  onAuthStateChanged(auth, async (user) => {
+    stopListeners(state.subs); stopListeners(state.houseSubs); stopListeners(state.viewSubs);
+    if (state.roomSub) { state.roomSub(); state.roomSub = null; }
+    Object.assign(state, { user, profile: null, games: [], houses: [], pages: [], pagesFor: null, rulesets: [], rules: [], rooms: [], players: [] });
+    $("who").hidden = !user;
+    $("guest-nav").hidden = true; $("signout").textContent = "Sign out";
+    if (user) {
+      try { state.profile = await ensureProfile(user); } catch (e) { fail(e); }
+      $("who-name").textContent = `${myDisplayName()}${isAppAdmin() ? " · app admin" : ""}`;
+    }
+    drawNav(); drawPickers();
+    if (approved()) startGlobalListeners();
+    if (isGuest()) { try { await startGuest(); } catch (e) { fail(e); } }
+    route();
+  });
+}
