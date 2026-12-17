@@ -8,7 +8,10 @@ export async function loadAI(fbApp, modelName, appCheckKey = "") {
   // App Check proves to Google that AI requests come from this app (Firebase requires it for AI Logic).
   if (appCheckKey) {
     const ac = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app-check.js`);
-    try { ac.initializeAppCheck(fbApp, { provider: new ac.ReCaptchaV3Provider(appCheckKey), isTokenAutoRefreshEnabled: true }); }
+    // Keys from Fraud Defense (reCAPTCHA Enterprise) are written as "enterprise:KEY"; plain keys are classic reCAPTCHA v3.
+    const enterprise = appCheckKey.startsWith("enterprise:");
+    const key = appCheckKey.replace(/^enterprise:/, "");
+    try { ac.initializeAppCheck(fbApp, { provider: enterprise ? new ac.ReCaptchaEnterpriseProvider(key) : new ac.ReCaptchaV3Provider(key), isTokenAutoRefreshEnabled: true }); }
     catch { /* already set up */ }
   }
   const ai = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-ai.js`);
