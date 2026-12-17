@@ -46,7 +46,8 @@ const playerLabel = (p) => (p.guest ? guestLabel(p.name) : p.npc ? `${p.name} (N
 const isAppAdmin = () => state.profile?.role === "admin";
 const house = () => state.houses.find((x) => x.id === state.houseId) || null;
 const houseRole = (hs = house()) => hs?.members?.[uid()]?.role || null;
-const isHouseAdmin = (hs = house()) => houseRole(hs) === "admin";
+// The person who created a house is always one of its admins.
+const isHouseAdmin = (hs = house()) => houseRole(hs) === "admin" || (!!hs && hs.createdBy === uid() && !!houseRole(hs));
 const game = () => state.games.find((g) => g.id === state.gameId) || null;
 const books = () => game()?.books || [];
 const bookById = (id) => books().find((b) => b.id === id);
@@ -767,6 +768,9 @@ async function createHouse(name, templateId, withPlayers) {
 
 function viewHouseSettings() {
   const hs = house();
+  if (hs.createdBy === uid() && houseRole(hs) && houseRole(hs) !== "admin") {
+    updateDoc(doc(db, "houses", hs.id), { [`members.${uid()}.role`]: "admin" }).catch(() => {});
+  }
   const admin = isHouseAdmin() || isAppAdmin();
   const link = `${location.origin}${location.pathname}#/join/${hs.id}/${hs.inviteCode || ""}`;
   const name = h("input", { type: "text", maxlength: 60, value: hs.name, disabled: !admin });
@@ -790,6 +794,7 @@ function viewHouseSettings() {
           try { await updateDoc(doc(db, "houses", hs.id), { [`members.${id}.role`]: sel.value }); toast(`${m.name} is now ${sel.value} in ${hs.name}.`); } catch (e) { fail(e); sel.value = m.role; }
         } }, ["member", "admin"].map((r) => h("option", { value: r }, r)));
         sel.value = m.role;
+        if (id === hs.createdBy) { sel.value = "admin"; sel.disabled = true; sel.title = "Created this house"; }
         return h("tr", {}, h("td", {}, m.name, id === uid() ? " (you)" : ""), h("td", {}, sel),
           h("td", {}, admin && id !== uid() ? h("button", { class: "danger small-btn", onclick: async () => {
             if (!(await confirmBox(`Remove ${m.name}?`, `${m.name} loses access to ${hs.name}. Their past games and decisions stay.`, "Remove", true))) return;
@@ -855,6 +860,8 @@ async function deleteHouse(hs) {
 async function viewJoin(hid, code) {
   const already = state.houses.find((x) => x.id === hid);
   if (already) { selectHouse(hid); return; }
+  // The house list may not have loaded yet: never re-join a house you're already in (it would reset your role).
+  try { const d = await getDoc(doc(db, "houses", hid)); if (d.exists() && d.data().members?.[uid()]) { selectHouse(hid); return; } } catch { /* not a member yet */ }
   render(h("div", { class: "auth-card panel stack center" }, h("h1", {}, "Joining house…")));
   try {
     await updateDoc(doc(db, "houses", hid), {
