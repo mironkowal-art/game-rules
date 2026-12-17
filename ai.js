@@ -3,8 +3,14 @@
 const V = "13.5.1";
 
 let model = null;
-export async function loadAI(fbApp, modelName) {
+export async function loadAI(fbApp, modelName, appCheckKey = "") {
   if (model) return model;
+  // App Check proves to Google that AI requests come from this app (Firebase requires it for AI Logic).
+  if (appCheckKey) {
+    const ac = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app-check.js`);
+    try { ac.initializeAppCheck(fbApp, { provider: new ac.ReCaptchaV3Provider(appCheckKey), isTokenAutoRefreshEnabled: true }); }
+    catch { /* already set up */ }
+  }
   const ai = await import(`https://www.gstatic.com/firebasejs/${V}/firebase-ai.js`);
   const instance = ai.getAI(fbApp, { backend: new ai.GoogleAIBackend() });
   const gm = ai.getGenerativeModel(instance, { model: modelName, generationConfig: { temperature: 0.2, responseMimeType: "application/json" } });

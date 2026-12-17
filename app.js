@@ -1,4 +1,4 @@
-import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL } from "./config.js";
+import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL, APP_CHECK_SITE_KEY } from "./config.js";
 import { loadAI } from "./ai.js";
 import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
@@ -1757,7 +1757,7 @@ ${index}`;
 }
 
 async function answerQuestion(question) {
-  const model = await loadAI(fbApp, AI_MODEL);
+  const model = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
   await loadPages();
   const turns = chatTurns();
   const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
@@ -1925,7 +1925,7 @@ function voiceControls(onText, { onStart } = {}) {
       clearTimeout(limit); stream.getTracks().forEach((t) => t.stop()); stop = null;
       setBusy(true, "…"); btn.disabled = true;
       try {
-        const ai = await loadAI(fbApp, AI_MODEL);
+        const ai = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
         const text = await ai.transcribe(new Blob(chunks, { type: mr.mimeType }), voiceLangName(lang.value));
         if (text) onText(text); else toast("Didn't catch that. Try again.");
       } catch (e) { console.error(e); toast("Couldn't turn the recording into text. Try again or type it."); }
@@ -1942,7 +1942,7 @@ function voiceControls(onText, { onStart } = {}) {
 async function toSearchWords(text) {
   if (!AI_ENABLED || voiceLang().startsWith("en")) return text;
   try {
-    const ai = await loadAI(fbApp, AI_MODEL);
+    const ai = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
     const out = await ai.json(`Turn this question about the board game "${game()?.name || ""}" into 2-6 English search keywords as they would appear in an English rulebook. Reply as JSON: {"keywords": "word word word"}.\nQuestion: ${text}`);
     return String(out.keywords || text);
   } catch { return text; }
