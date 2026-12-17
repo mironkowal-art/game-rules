@@ -211,8 +211,11 @@ const refsHelp = () => `Pages, e.g.: ${books().slice(0, 3).map((b, i) => `${b.id
 
 function rulesetsForGame() {
   const list = state.rulesets.filter((s) => s.id !== defaultSetId());
-  return [{ id: defaultSetId(), name: "Default", kind: "default" }, ...list.sort(byText((s) => s.name))];
+  return [{ id: defaultSetId(), name: "Default", kind: "default", base: "official" }, ...list.sort(byText((s) => s.name))];
 }
+// Which original rulebooks a set is built on ("official" or an alternative source such as UCR). The originals are never changed.
+const rulesetBase = (id) => (id === defaultSetId() || !id ? "official" : state.rulesets.find((s) => s.id === id)?.base || "official");
+const setLabel = (s) => `${s.name}${typeof altComp === "function" && altComp() ? ` · ${sourceName(rulesetBase(s.id))}` : ""}`;
 const rulesetName = (id) => (id === defaultSetId() || !id ? "Default" : state.rulesets.find((s) => s.id === id)?.name || "Unknown set");
 const selectedSetKey = () => `rs:${state.houseId}:${state.gameId}`;
 function selectedSet() {
@@ -229,6 +232,8 @@ function effectiveRules(setId) {
   const def = active.filter((r) => (r.rulesetId || defaultSetId()) === defaultSetId());
   if (setId === defaultSetId()) return def.map((r) => ({ ...r, origin: "default" }));
   const own = active.filter((r) => r.rulesetId === setId);
+  const set = state.rulesets.find((x) => x.id === setId);
+  if (set && (set.inherits === false || rulesetBase(setId) !== "official")) return own.map((r) => ({ ...r, origin: "own" })).sort(byText((r) => r.title));
   const replaced = new Set(own.map((r) => r.replaces).filter(Boolean));
   return [...def.filter((r) => !replaced.has(r.id)).map((r) => ({ ...r, origin: "inherited" })), ...own.map((r) => ({ ...r, origin: "own" }))]
     .sort(byText((r) => r.title));
@@ -802,15 +807,6 @@ function viewHouseSettings() {
             updateDoc(doc(db, "houses", hs.id), { [`members.${id}`]: deleteField(), memberUids: arrayRemove(id) }).catch(fail);
           } }, "Remove") : null));
       })))),
-    game() && altComp() ? (() => {
-      const sel = h("select", { disabled: !admin, onchange: () => updateDoc(doc(db, "houses", hs.id), { [`coreSource.${state.gameId}`]: sel.value }).then(() => toast("Saved.")).catch(fail) },
-        sourceList().map((x) => h("option", { value: x.id }, x.name)));
-      sel.value = coreSource(hs);
-      return h("div", { class: "panel stack" },
-        h("h2", {}, `${game().name}: our core rules`),
-        h("p", { class: "small muted" }, "The AI answers from these rulebooks only. When they don't settle a question, it offers to look in the other rulebooks, and tells you that answer isn't from your core rules. The two are never mixed in one answer."),
-        sel);
-    })() : null,
     game() && components().length ? (() => {
       const list = componentChecklist(houseOwnedIds(hs), { disabled: !admin });
       return h("div", { class: "panel stack" },
@@ -905,7 +901,7 @@ async function viewRules(currentKey, params) {
   const byPage = rulesByPage(setId);
   const roomDec = roomDecisionsByPage();
   const setSel = h("select", { disabled: inRoomNow, "aria-label": "Rule set", onchange: () => { setSelectedSet(setSel.value); route(); } },
-    rulesetsForGame().map((s) => h("option", { value: s.id }, s.name)));
+    rulesetsForGame().map((s) => h("option", { value: s.id }, setLabel(s))));
   setSel.value = setId;
   const searchBox = h("input", { type: "search", placeholder: "Search rules and house rules…", value: rulesUi.q, "aria-label": "Search" });
   const chips = h("div", { class: "chips" });
@@ -1060,7 +1056,7 @@ function viewSets(setIdParam) {
   render(h("div", { class: "stack" },
     h("div", { class: "spread" }, h("h1", {}, `House rules: ${house().name}`),
       admin ? h("button", { onclick: newSetDialog }, "New rule set") : null),
-    h("div", { class: "chips" }, sets.map((s) => h("a", { class: "chip" + (s.id === setId ? " on" : ""), href: `#/sets/${s.id}` }, s.name))),
+    h("div", { class: "chips" }, sets.map((s) => h("a", { class: "chip" + (s.id === setId ? " on" : ""), href: `#/sets/${s.id}` }, setLabel(s)))),
     h("div", { class: "panel stack" },
       h("div", { class: "spread" },
         h("div", {}, h("h2", {}, set.name), h("p", { class: "muted small" }, isDefault
@@ -1097,18 +1093,63 @@ function archivedList(setId) {
     h("div", { class: "list" }, arch.map((r) => h("div", { class: "item" }, h("a", { class: "title", href: `#/rule/${r.id}` }, r.title), h("span", { class: "muted small" }, ` · ${r.lastNote || ""}`)))));
 }
 
-async function newSetDialog() {
+async function newSetDialog(presetBase = "official", open = true) {
   const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. Quick game, Borg night" });
   const desc = h("input", { type: "text", maxlength: 200, placeholder: "What's different (optional)" });
+  const base = h("select", {}, sourceList().map((x) => h("option", { value: x.id }, x.name)));
+  base.value = presetBase;
+  const inherit = h("input", { type: "checkbox", checked: true });
+  const inheritRow = h("label", { class: "row" }, inherit, h("span", {}, "Start with the Default house rules (and follow later changes to Default)"));
+  const sync = () => { inheritRow.hidden = base.value !== "official"; };
+  base.addEventListener("change", sync); sync();
   const id = await dialog("New rule set", h("div", { class: "stack" },
-    h("p", { class: "muted small" }, "A custom set starts with everything in Default. Add rules to it, or change Default rules just for this set."),
-    h("label", {}, "Name", name), h("label", {}, "Description", desc)), [
+    h("p", { class: "muted small" }, "A rule set is the original rulebooks plus your changes. The original rulebooks themselves are never changed."),
+    h("label", {}, "Name", name),
+    sourceList().length > 1 ? h("label", {}, "Built on", base) : null,
+    inheritRow,
+    h("label", {}, "Description", desc)), [
     { label: "Create", class: "primary", run: async () => {
       if (!name.value.trim()) { toast("Give the set a name.", true); return false; }
-      try { return (await addDoc(hcol("rulesets"), { game: state.gameId, name: name.value.trim(), description: desc.value.trim(), kind: "custom", createdAt: serverTimestamp(), createdBy: uid() })).id; }
-      catch (e) { fail(e); return false; }
+      try {
+        const ref = await addDoc(hcol("rulesets"), { game: state.gameId, name: name.value.trim(), description: desc.value.trim(), kind: "custom",
+          base: base.value, inherits: base.value === "official" && inherit.checked, createdAt: serverTimestamp(), createdBy: uid() });
+        state.rulesets.push({ id: ref.id, game: state.gameId, name: name.value.trim(), base: base.value, inherits: base.value === "official" && inherit.checked });
+        return ref.id;
+      } catch (e) { fail(e); return false; }
     } }, { label: "Cancel", value: null }]);
-  if (id) go(`#/sets/${id}`);
+  if (id && open) go(`#/sets/${id}`);
+  return id;
+}
+
+// A full, independent copy of a set (its current rules become the copy's own rules).
+async function cloneSet(fromId, name) {
+  const base = rulesetBase(fromId);
+  const ref = await addDoc(hcol("rulesets"), { game: state.gameId, name, description: `Copy of ${rulesetName(fromId)}`, kind: "custom",
+    base, inherits: false, copiedFromSet: fromId, createdAt: serverTimestamp(), createdBy: uid() });
+  state.rulesets.push({ id: ref.id, game: state.gameId, name, base, inherits: false });
+  for (const r of effectiveRules(fromId)) {
+    const { id, origin, version, updatedAt, createdAt, replaces, ...rest } = r;
+    await saveHouseRule(null, { ...rest, rulesetId: ref.id }, `Copied from ${rulesetName(fromId)}`);
+  }
+  return ref.id;
+}
+
+// For a definite change: change the set in use, or copy it into a new set with the change. Returns the set id, or null.
+async function chooseChangeTarget(setId) {
+  const mode = h("select", {},
+    h("option", { value: "same" }, `Change "${rulesetName(setId)}"`),
+    h("option", { value: "clone" }, `Copy "${rulesetName(setId)}" into a new set with this change`));
+  const name = h("input", { type: "text", maxlength: 60, value: `${rulesetName(setId)} (new)` });
+  const nameRow = h("label", { hidden: true }, "Name of the new set", name);
+  mode.addEventListener("change", () => { nameRow.hidden = mode.value !== "clone"; });
+  return dialog("Where should this change go?", h("div", { class: "stack" },
+    h("p", { class: "small muted" }, `Built on ${sourceName(rulesetBase(setId))}. The original rulebooks are never changed; only your rule set is.`),
+    mode, nameRow), [
+    { label: "Continue", class: "primary", run: async () => {
+      if (mode.value === "same") return setId;
+      if (!name.value.trim()) { toast("Name the new set.", true); return false; }
+      try { const id = await cloneSet(setId, name.value.trim()); toast(`New set "${name.value.trim()}" made.`); return id; } catch (e) { fail(e); return false; }
+    } }, { label: "Cancel", value: null }]);
 }
 async function renameSet(set) {
   const name = h("input", { type: "text", maxlength: 60, value: set.name });
@@ -1387,8 +1428,18 @@ async function playerFor(name, withUid = null) {
 }
 
 function setChooser() {
-  const sel = h("select", {}, rulesetsForGame().map((s) => h("option", { value: s.id }, s.name)));
+  const sel = h("select", {}, rulesetsForGame().map((s) => h("option", { value: s.id }, setLabel(s))),
+    isHouseAdmin() ? [h("option", { disabled: true }, "──────────"),
+      sourceList().map((x) => h("option", { value: `__new:${x.id}` }, `＋ New rule set from ${x.name}…`))] : null);
   sel.value = selectedSet();
+  // "＋ New rule set" opens the dialog and selects the new set
+  sel.addEventListener("change", async () => {
+    if (!sel.value.startsWith("__new:")) return;
+    const base = sel.value.slice(6);
+    sel.value = selectedSet();
+    const id = await newSetDialog(base, false);
+    if (id) { const s2 = state.rulesets.find((x) => x.id === id) || { id, name: "New set" }; sel.prepend(h("option", { value: id }, setLabel(s2))); sel.value = id; }
+  });
   return sel;
 }
 // Add-ons ticked when opening a room: this phone's saved choice, else the house default, else base game only.
@@ -1586,7 +1637,8 @@ function roomContent(r, decisions) {
       h("div", { class: "spread" }, h("h1", {}, r.title),
         h("span", { class: `tag ${live ? "live" : ""}` }, live ? "live" : `finished ${fmtDate(r.endedAt || r.date)}`)),
       h("div", { class: "muted small" }, `${game()?.name || ""} · ${house().name} · host ${r.hostName || "?"} · started ${fmtDateTime(r.startedAt)}`),
-      h("div", { class: "small" }, "House rules: ", isGuest() ? rulesetName(r.rulesetId) : h("a", { href: `#/sets/${r.rulesetId || defaultSetId()}` }, rulesetName(r.rulesetId))),
+      h("div", { class: "small" }, "Rules: ", isGuest() ? rulesetName(r.rulesetId) : h("a", { href: `#/sets/${r.rulesetId || defaultSetId()}` }, rulesetName(r.rulesetId)),
+        altComp() ? h("span", { class: "muted" }, ` (built on ${sourceName(rulesetBase(r.rulesetId || defaultSetId()))})`) : null),
       Array.isArray(r.components) && components().length ? h("div", { class: "small" }, "Add-ons: ", componentNames(r.components).join(", ") || "base game only") : null,
       playersBlock(r),
       live && !inRoom(r) ? h("div", {}, h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join this room")) : null,
@@ -1856,10 +1908,13 @@ async function logDecisionDialog(room, refs = [], presetText = "") {
         const parsed = parseRefs(refsIn.value);
         let houseRuleId = null;
         if (status === "house") {
+          const target = await chooseChangeTarget(rr?.rulesetId || selectedSet());
+          if (!target) return false;
           houseRuleId = await saveHouseRule(null, {
             title: houseTitle.value.trim() || text.value.trim().split(/\n|\.\s/)[0].slice(0, 80), body: text.value, refs: parsed,
-            rulesetId: rr?.rulesetId || selectedSet(),
+            rulesetId: target,
           }, "Made in a game room", { sourceRoom: roomId });
+          if (rr && target !== (rr.rulesetId || defaultSetId())) await updateDoc(hdoc("rooms", roomId), { rulesetId: target });
         }
         await addDoc(hcol("rooms", roomId, "decisions"), {
           text: text.value.trim().slice(0, 4000), refs: parsed, raisedBy: raised.value || "", status,
@@ -1900,12 +1955,14 @@ function decisionCard(r, d) {
       } }, "Delete") : null));
 }
 
-function decisionToHouseRule(r, d) {
+async function decisionToHouseRule(r, d) {
+  const target = await chooseChangeTarget(r.rulesetId || defaultSetId());
+  if (!target) return;
   stopListeners(state.viewSubs);
   const back = parseRoute().name === "decide" ? "#/decide" : `#/rooms/${r.id}`;
   viewRuleEdit(null, {
     title: d.text.split(/\n|\.\s/)[0].slice(0, 80), body: d.text, refs: d.refs || [], tags: [], back,
-    rulesetId: r.rulesetId || defaultSetId(), extra: { sourceRoom: r.id },
+    rulesetId: target, extra: { sourceRoom: r.id },
     after: (newId) => updateDoc(hdoc("rooms", r.id, "decisions", d.id), { status: "house", houseRuleId: newId }),
   });
 }
@@ -2080,7 +2137,8 @@ const isAltPage = (p) => { const ids = pageComponents(p); return ids.length > 0 
 const sourceList = () => altComp() ? [
   { id: "official", name: game()?.officialName || "Official rules" },
   { id: altComp().id, name: altComp().name.replace(/\s*\(.*\)/, "") }] : [{ id: "official", name: "Official rules" }];
-const coreSource = (hs = house()) => { const v = hs?.coreSource?.[state.gameId]; return sourceList().some((x) => x.id === v) ? v : "official"; };
+// The rulebooks the current rule set (the room's, or the one picked in Rules) is built on.
+const coreSource = () => { const v = rulesetBase(selectedSet()); return sourceList().some((x) => x.id === v) ? v : "official"; };
 const otherSource = () => sourceList().find((x) => x.id !== coreSource())?.id || null;
 const sourceName = (id) => sourceList().find((x) => x.id === id)?.name || id;
 const pagesOfSource = (id) => state.pages.filter((p) => (id === "official" ? !isAltPage(p) && pageInUse(p) : isAltPage(p)));
@@ -2220,9 +2278,9 @@ function viewAsk() {
       t.refs?.length ? h("div", { class: "small" }, "Pages: ", refLinks(t.refs)) : null,
       t.houseRulesUsed?.length ? h("div", { class: "small" }, "House rules used: ", t.houseRulesUsed.join(", ")) : null,
       !t.pending && !t.error && altComp() ? h("div", { class: "small " + (t.source === coreSource() ? "muted" : "warn") }, "Source: ",
-        t.source === coreSource() ? `${sourceName(t.source)} (your core rules)` : `${sourceName(t.source)}, NOT your core rules (${sourceName(coreSource())})`) : null,
+        t.source === coreSource() ? `${sourceName(t.source)} (what your rule set "${rulesetName(selectedSet())}" is built on)` : `${sourceName(t.source)}, NOT what your rule set is built on (${sourceName(coreSource())})`) : null,
       !t.pending && !t.error && altComp() && t.source === coreSource() && (t.unclear || t.notFound)
-        ? h("div", { class: "notice small" }, `${sourceName(coreSource())} doesn't settle this. Should I look in ${sourceName(otherSource())}? It won't be mixed with your core rules.`) : null,
+        ? h("div", { class: "notice small" }, `${sourceName(coreSource())} doesn't settle this. Should I look in ${sourceName(otherSource())}? It won't be mixed with your rules.`) : null,
       t.unclear ? h("div", { class: "notice small" }, "The rules don't clearly settle this.", t.suggestedRuling ? [h("br"), h("strong", {}, "Possible ruling: "), t.suggestedRuling] : null) : null,
       !t.pending && !t.error ? h("div", { class: "row" },
         (activeRoom() || !isGuest()) ? h("button", { class: "small-btn", onclick: () => logDecisionDialog(null, t.refs || [], t.suggestedRuling || `${t.question}\n→ ${t.text}`) }, "Log as a decision") : null,
