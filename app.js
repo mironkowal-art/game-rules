@@ -484,17 +484,29 @@ function drawPickers() {
   const box = $("pickers");
   box.replaceChildren();
   if (!approved()) return;
-  if (state.houses.length) {
-    const hs = h("select", { "aria-label": "House", onchange: () => selectHouse(hs.value) },
-      state.houses.map((x) => h("option", { value: x.id }, x.name)));
-    hs.value = state.houseId;
+  if (!isGuest()) {
+    const hs = h("select", { "aria-label": "House", onchange: () => {
+      if (hs.value === "__new") { hs.value = state.houseId || ""; newHouseDialog(); return; }
+      if (hs.value === "__all") { hs.value = state.houseId || ""; go("#/houses"); return; }
+      selectHouse(hs.value);
+    } },
+      state.houses.length ? null : h("option", { value: "" }, "No house yet"),
+      state.houses.map((x) => h("option", { value: x.id }, x.name)),
+      h("option", { disabled: true }, "──────────"),
+      h("option", { value: "__new" }, "＋ New house…"),
+      state.houses.length > 1 ? h("option", { value: "__all" }, "All my houses…") : null);
+    hs.value = state.houseId || "";
     box.append(hs);
   }
-  if (state.games.length > 1) {
-    const gs = h("select", { "aria-label": "Game", onchange: () => selectGame(gs.value) }, state.games.map((g) => h("option", { value: g.id }, g.name)));
+  if (state.games.length) {
+    const gs = h("select", { "aria-label": "Game", onchange: () => {
+      if (gs.value === "__add") { gs.value = state.gameId; go("#/admin"); return; }
+      selectGame(gs.value);
+    } }, state.games.map((g) => h("option", { value: g.id }, g.name)),
+      isAppAdmin() ? [h("option", { disabled: true }, "──────────"), h("option", { value: "__add" }, "＋ Add a game…")] : null);
     gs.value = state.gameId;
     box.append(gs);
-  } else if (game()) box.append(h("span", { class: "muted small" }, game().name));
+  }
 }
 function updateNavCounts() {
   const live = state.rooms.filter((r) => r.status === "live").length;
@@ -755,7 +767,7 @@ async function createHouse(name, templateId, withPlayers) {
 
 function viewHouseSettings() {
   const hs = house();
-  const admin = isHouseAdmin();
+  const admin = isHouseAdmin() || isAppAdmin();
   const link = `${location.origin}${location.pathname}#/join/${hs.id}/${hs.inviteCode || ""}`;
   const name = h("input", { type: "text", maxlength: 60, value: hs.name, disabled: !admin });
   const members = Object.entries(hs.members || {}).sort(byText(([, m]) => m.name));
@@ -2218,7 +2230,7 @@ function viewStats() {
   for (const [id, row] of Object.entries(t)) { const pl = !row.npc && state.players.find((x) => x.id === id); if (pl) row.name = pl.name; }
   const rows = Object.values(t).sort((a, b) => b.wins - a.wins || (b.wins / b.games) - (a.wins / a.games) || a.name.localeCompare(b.name));
   render(h("div", { class: "stack" },
-    h("h1", {}, `Wins: ${house().name}`),
+    h("h1", {}, `Results: ${house().name} · ${game().name}`),
     h("p", { class: "muted" }, `${game().name} · ${rooms.length} finished game(s). Only games ended with "End game" count. Guest accounts aren't counted. NPCs like the Borg have their own row: when the Borg win, every player lost.`),
     h("div", { class: "panel scroll-x" }, rows.length ? h("table", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Wins"), h("th", {}, "Games"), h("th", {}, "Draws"), h("th", {}, "Win rate"), h("th", {}, "Won with"), h("th", {}, "Last game"))),
