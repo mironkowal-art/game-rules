@@ -1509,7 +1509,7 @@ function setupPanel(r) {
   const opts = setupOptions(r);
   const chosen = opts.find((o) => o.id === r.setupBoard) || opts[0];
   const det = h("details", { class: "setup", open: !r.setupDone });
-  const sel = h("select", { "aria-label": "Galaxy setup", disabled: !run, onchange: () => updateDoc(hdoc("rooms", r.id), { setupBoard: sel.value }).catch(fail) },
+  const sel = h("select", { "aria-label": "Table setup", disabled: !run, onchange: () => updateDoc(hdoc("rooms", r.id), { setupBoard: sel.value }).catch(fail) },
     opts.map((o) => h("option", { value: o.id }, o.name)));
   sel.value = chosen?.id || "";
   const steps = (o) => h("ol", { class: "setup-steps" }, (o.steps || []).map((x) => h("li", {}, x)));
@@ -1529,7 +1529,7 @@ function setupPanel(r) {
     h("summary", {}, h("h2", { class: "inline" }, "Setup"), r.setupDone ? h("span", { class: "muted small" }, " · done (tap to show)") : null),
     h("div", { class: "stack" },
       h("div", { class: "stack-tight" },
-        h("h3", {}, "The galaxy"),
+        h("h3", {}, "Table setup"),
         h("div", { class: "row" }, sel,
           run && isHouseAdmin() ? h("button", { class: "small-btn", onclick: () => customSetupDialog() }, "＋ Our own setup") : null,
           chosen?.custom && isHouseAdmin() ? h("button", { class: "small-btn danger", onclick: () => deleteCustomSetup(chosen.index) }, "Delete this setup") : null),
