@@ -9,6 +9,15 @@ export async function loadAI(fbApp, modelName) {
   const instance = ai.getAI(fbApp, { backend: new ai.GoogleAIBackend() });
   const gm = ai.getGenerativeModel(instance, { model: modelName, generationConfig: { temperature: 0.2, responseMimeType: "application/json" } });
   model = {
+    // Turn a short voice recording into text (used where the browser has no speech recognition of its own).
+    async transcribe(blob, language) {
+      const data = await blobToBase64(blob);
+      const out = await this.json([
+        { text: `Transcribe this short voice recording of someone asking about board game rules. The speaker most likely uses ${language}. Reply as JSON: {"text": "..."} with exactly what was said, no translation. If nothing intelligible was said, reply {"text": ""}.` },
+        { inlineData: { mimeType: (blob.type || "audio/webm").split(";")[0], data } },
+      ]);
+      return String(out.text || "").trim();
+    },
     async json(prompt) {
       const res = await gm.generateContent(prompt);
       const text = res.response.text();
@@ -17,4 +26,13 @@ export async function loadAI(fbApp, modelName) {
     },
   };
   return model;
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",")[1] || "");
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
 }

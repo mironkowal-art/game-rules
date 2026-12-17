@@ -42,7 +42,7 @@ const uid = () => state.user?.uid;
 const approved = () => ["member", "admin"].includes(state.profile?.role);
 const isGuest = () => state.profile?.role === "guest";
 const guestLabel = (name) => `${name} (Guest Account)`;
-const playerLabel = (p) => (p.guest ? guestLabel(p.name) : p.name);
+const playerLabel = (p) => (p.guest ? guestLabel(p.name) : p.npc ? `${p.name} (NPC)` : p.name);
 const isAppAdmin = () => state.profile?.role === "admin";
 const house = () => state.houses.find((x) => x.id === state.houseId) || null;
 const houseRole = (hs = house()) => hs?.members?.[uid()]?.role || null;
@@ -79,6 +79,17 @@ function civsInUse(ids = activeComponentIds()) {
 function victoryOptions(ids = activeComponentIds()) {
   return (game()?.victoryTypes || []).map((v) => (typeof v === "string" ? { name: v } : v))
     .filter((v) => !v.component || ids.includes(v.component)).map((v) => v.name);
+}
+// Non-player factions an add-on brings to the table (e.g. the Borg), shown as NPC players in a room.
+function npcPlayersFor(ids) {
+  return components().filter((c) => ids.includes(c.id)).flatMap((c) => (c.npcPlayers || []).map((name) => ({
+    playerId: `npc-${c.id}-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`, name, civ: "", npc: true,
+  })));
+}
+function withNpcs(players, ids) {
+  const npcs = npcPlayersFor(ids);
+  const keep = players.filter((p) => !p.npc || npcs.some((n) => n.playerId === p.playerId));
+  return [...keep, ...npcs.filter((n) => !keep.some((p) => p.playerId === n.playerId))];
 }
 const componentNames = (ids) => components().filter((c) => ids.includes(c.id) && !c.base).map((c) => c.name);
 function componentChecklist(selected, { disabled = false, only = null } = {}) {
@@ -784,7 +795,7 @@ async function viewJoin(hid, code) {
 
 /* ================================================================== rules */
 
-const rulesUi = { q: "", book: "", showAll: false };
+const rulesUi = { q: "", book: "", showAll: false, question: "" };
 
 async function viewRules(currentKey, params) {
   if (params.has("q")) rulesUi.q = params.get("q");
@@ -814,7 +825,11 @@ async function viewRules(currentKey, params) {
   const drawResults = () => {
     const found = searchPages(rulesUi.q, rulesUi.book, byPage, visible);
     results.replaceChildren();
+    const question = (rulesUi.question || rulesUi.q).trim();
     append(results, [
+      AI_ENABLED && question.split(/\s+/).length >= 3 ? h("button", { class: "ask-ai", onclick: () => askAI(question) },
+        h("strong", {}, "✨ Ask the AI"), h("span", { class: "small" }, `“${question}”`),
+        h("span", { class: "muted small" }, "Reads the rulebooks and your house rules, answers with page links")) : null,
       h("p", { class: "muted small" }, rulesUi.q ? `${found.length} page(s) match` : `${found.length} pages`),
       found.slice(0, 200).map((p) => h("a", { class: "result" + (p.key === currentKey ? " current" : ""), href: `#/rules/${p.key}` },
         h("span", { class: "spread" }, h("span", { class: "ref" }, refLabel(p)),
@@ -866,13 +881,20 @@ async function viewRules(currentKey, params) {
     ]);
   };
   let t;
-  searchBox.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { rulesUi.q = searchBox.value; drawResults(); drawReader(); }, 180); });
+  searchBox.addEventListener("keydown", (e) => { if (e.key === "Enter" && AI_ENABLED && searchBox.value.trim().split(/\s+/).length >= 3) askAI(searchBox.value.trim()); });
+  searchBox.addEventListener("input", () => { rulesUi.question = ""; clearTimeout(t); t = setTimeout(() => { rulesUi.q = searchBox.value; drawResults(); drawReader(); }, 180); });
   drawChips(); drawResults(); drawReader();
   render(h("div", { class: "rules-layout" + (currentKey ? " reading" : "") },
     h("div", { class: "panel stack" },
       h("label", { class: "row small" }, h("span", {}, "House rules:"), h("div", { class: "grow" }, setSel)),
       inRoomNow ? h("p", { class: "muted small" }, "Set by the room you're playing in.") : null,
-      searchBox, chips,
+      h("div", { class: "row search-row" }, h("div", { class: "grow" }, searchBox),
+        voiceControls(async (said) => {
+          searchBox.value = said; toast(AI_ENABLED && !voiceLang().startsWith("en") ? `Heard: “${said}”. Searching in English…` : `Heard: “${said}”`);
+          const words = await toSearchWords(said);
+          searchBox.value = words; rulesUi.q = words; rulesUi.question = said; drawResults(); drawReader();
+        })),
+      chips,
       hiddenCount ? h("label", { class: "row small muted" },
         h("input", { type: "checkbox", checked: rulesUi.showAll, onchange: (e) => { rulesUi.showAll = e.target.checked; route(); } }),
         h("span", {}, `Show ${hiddenCount} page(s) for add-ons not in use`)) : null,
@@ -1193,7 +1215,7 @@ function viewRoomList() {
     h("div", { class: "stack-tight" },
       h("a", { class: "title", href: `#/rooms/${r.id}` }, r.title || "Game"),
       h("div", { class: "muted small" }, isLive(r) ? `Host ${r.hostName || "?"} · started ${fmtTime(r.startedAt)} · rules: ${rulesetName(r.rulesetId)}`
-        : `${fmtDate(r.date)}${winnersText(r) ? ` · won by ${winnersText(r)}` : ""}`),
+        : `${fmtDate(r.date)}${winnersText(r) === "draw" ? " · draw" : winnersText(r) ? ` · won by ${winnersText(r)}` : ""}`),
       (r.players || []).length ? h("div", { class: "small" }, (r.players || []).map((p) => (p.civ ? `${playerLabel(p)} (${p.civ})` : playerLabel(p))).join(", ")) : null),
     isLive(r) ? (inRoom(r) ? h("a", { class: "btn", href: `#/rooms/${r.id}` }, "Open") : h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join")) : null);
   render(h("div", { class: "stack" },
@@ -1204,6 +1226,7 @@ function viewRoomList() {
 }
 
 function winnersText(r) {
+  if (r.result?.draw) return "draw";
   const ids = r.result?.winners || [];
   return (r.players || []).filter((p) => ids.includes(p.playerId)).map(playerLabel).join(" & ");
 }
@@ -1244,8 +1267,26 @@ async function saveRoomDefault(ids) {
   }
 }
 
-async function createRoom(title, rulesetId, players = [], comps = roomDefaultIds()) {
+// Gives players a random faction from the add-ons in play, each faction once.
+// all=false: only players without one; all=true: deal everyone again. Returns how many got none.
+function dealCivs(players, compIds, all) {
+  const pool = civsInUse(compIds);
+  const taken = all ? [] : players.filter((p) => !p.npc).map((p) => p.civ).filter(Boolean);
+  const free = pool.filter((c) => !taken.includes(c));
+  for (let i = free.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [free[i], free[j]] = [free[j], free[i]]; }
+  let missing = 0;
+  for (const p of players) {
+    if (p.npc) continue;
+    if (!all && p.civ) continue;
+    if (free.length) p.civ = free.pop(); else { p.civ = all ? "" : p.civ; missing++; }
+  }
+  return missing;
+}
+
+async function createRoom(title, rulesetId, players = [], comps = roomDefaultIds(), extra = {}) {
+  players = withNpcs(players, comps);
   return (await addDoc(hcol("rooms"), {
+    ...extra,
     game: state.gameId, title, date: today(), status: "live", rulesetId, guestCode: randomCode(), components: comps,
     hostUid: uid(), hostName: myName(), participants: [], guests: [], players, notes: "",
     startedAt: serverTimestamp(), createdAt: serverTimestamp(),
@@ -1256,6 +1297,7 @@ async function newRoomDialog() {
   const title = h("input", { type: "text", maxlength: 120, value: `${game().short || game().name} – ${fmtDate(new Date())}` });
   const sets = setChooser();
   const meToo = h("input", { type: "checkbox", checked: true });
+  const randomCivs = h("input", { type: "checkbox", checked: localStorage.getItem("randomCivs") === "1" });
   const owned = houseOwnedIds();
   const comps = components().length ? componentChecklist(roomDefaultIds(), { only: owned }) : null;
   const remember = h("input", { type: "checkbox" });
@@ -1266,6 +1308,7 @@ async function newRoomDialog() {
       h("span", { class: "small muted" }, "Add-ons in this game (tick what you're playing with)"), comps,
       h("label", { class: "row small" }, remember, h("span", {}, isHouseAdmin() ? "Use this choice as the default for new rooms in this house" : "Use this choice as my default on this phone"))) : null,
     h("label", { class: "row" }, meToo, h("span", {}, "I'm playing too (add me as a player)")),
+    (game()?.civs?.length || components().length) ? h("label", { class: "row" }, randomCivs, h("span", {}, "Deal factions at random (from the add-ons ticked above)")) : null,
     h("p", { class: "muted small" }, "You can add the other players inside the room.")), [
     { label: "Open room", class: "primary", run: async () => {
       try {
@@ -1273,7 +1316,9 @@ async function newRoomDialog() {
         if (meToo.checked) { const me = await playerFor(myName(), uid()); players.push({ playerId: me.id, name: me.name, civ: "" }); }
         const chosen = comps ? comps.value() : houseOwnedIds();
         if (comps && remember.checked) await saveRoomDefault(chosen);
-        return await createRoom(title.value.trim() || game().name, sets.value, players, chosen);
+        try { localStorage.setItem("randomCivs", randomCivs.checked ? "1" : "0"); } catch {}
+        if (randomCivs.checked) dealCivs(players, chosen, false);
+        return await createRoom(title.value.trim() || game().name, sets.value, players, chosen, { randomCivs: randomCivs.checked });
       } catch (e) { fail(e); return false; }
     } },
     { label: "Cancel", value: null }]);
@@ -1294,7 +1339,7 @@ async function joinRoom(r) {
 async function viewRoom(id) {
   const box = h("div", { class: "stack" }, h("p", { class: "muted" }, "Loading…"));
   render(h("div", { class: "stack" }, isGuest() ? null : h("a", { href: "#/rooms", class: "small" }, "← All game rooms"), box));
-  let room = null, decisions = [];
+  let room = null, decisions = [], photos = [];
   const draw = () => {
     if (document.querySelector(".dialog-bg")) return;
     const a = document.activeElement;
@@ -1302,12 +1347,18 @@ async function viewRoom(id) {
     box.replaceChildren();
     if (!room) return append(box, h("p", {}, "That game room doesn't exist."));
     append(box, roomContent(room, decisions));
+    const pp = photosPanel(room, photos);
+    if (pp) box.append(pp);
   };
   state.viewSubs.push(onSnapshot(hdoc("rooms", id), (s) => {
     room = s.exists() ? { id, ...s.data() } : null;
     if (room && isLive(room) && inRoom(room) && state.activeRoomId !== id) setActiveRoom(id);
     draw();
   }, fail));
+  state.viewSubs.push(onSnapshot(hcol("rooms", id, "photos"), (s) => {
+    photos = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0));
+    draw();
+  }, () => {}));
   state.viewSubs.push(onSnapshot(hcol("rooms", id, "decisions"), (s) => {
     decisions = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0));
     draw();
@@ -1369,19 +1420,21 @@ function playersBlock(r) {
 function resultBlock(r) {
   const w = winnersText(r);
   return h("div", { class: "result-box" },
-    h("strong", {}, w ? `Winner: ${w}` : "No winner recorded"),
+    h("strong", {}, w === "draw" ? "Draw: nobody won" : w ? `Winner: ${w}` : "No winner recorded"),
     r.result?.how ? h("span", { class: "muted" }, ` · ${r.result.how}`) : null,
     r.result?.note ? h("div", { class: "small pre" }, r.result.note) : null);
 }
 
 async function playersDialog(r) {
-  const list = (r.players || []).map((p) => ({ ...p }));
-  const civList = h("datalist", { id: "civ-options" }, civsInUse(Array.isArray(r.components) ? r.components : houseOwnedIds()).map((c) => h("option", { value: c })));
+  const roomComps = Array.isArray(r.components) ? r.components : houseOwnedIds();
+  const list = withNpcs((r.players || []).map((p) => ({ ...p })), roomComps);
+  const civList = h("datalist", { id: "civ-options" }, civsInUse(roomComps).map((c) => h("option", { value: c })));
   const rosterList = h("datalist", { id: "roster-options" }, state.players.map((p) => h("option", { value: p.name })));
   const rows = h("div", { class: "stack" });
   const drawRows = () => {
     rows.replaceChildren();
     append(rows, list.length ? list.map((p, i) => {
+      if (p.npc) return h("div", { class: "row" }, h("strong", { class: "grow" }, playerLabel(p)), h("span", { class: "grow muted small" }, "Played by the game (comes with the add-on)"));
       const civ = h("input", { type: "text", value: p.civ || "", list: "civ-options", placeholder: "Civilization / faction", oninput: () => (p.civ = civ.value.trim()) });
       return h("div", { class: "row" }, h("strong", { class: "grow" }, playerLabel(p)), h("div", { class: "grow" }, civ),
         h("button", { class: "danger", type: "button", onclick: () => { list.splice(i, 1); drawRows(); } }, "Remove"));
@@ -1395,13 +1448,19 @@ async function playersDialog(r) {
     try {
       const p = await playerFor(n);
       if (list.some((x) => x.playerId === p.id)) return toast(`${p.name} is already in this game.`);
-      list.push({ playerId: p.id, name: p.name, civ: newCiv.value.trim() });
+      const entry = { playerId: p.id, name: p.name, civ: newCiv.value.trim() };
+      list.push(entry);
+      if (r.randomCivs && !entry.civ && dealCivs(list, roomComps, false)) toast("Not enough factions left for everyone.");
       newName.value = ""; newCiv.value = ""; drawRows(); newName.focus();
     } catch (e) { fail(e); }
   };
   newName.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
   drawRows();
   await dialog("Players", h("div", { class: "stack" }, civList, rosterList, rows,
+    civsInUse(roomComps).length ? h("div", { class: "row" },
+      h("button", { type: "button", onclick: () => { if (!list.length) return toast("Add players first."); if (dealCivs(list, roomComps, true)) toast("Not enough factions for everyone."); drawRows(); } }, "🎲 Deal factions at random"),
+      h("button", { type: "button", class: "link small", onclick: () => { dealCivs(list, roomComps, false); drawRows(); } }, "Only fill the empty ones")) : null,
+    r.randomCivs ? h("p", { class: "muted small" }, "This room deals factions at random: new players get one automatically.") : null,
     h("h3", {}, "Add a player"),
     h("div", { class: "row" }, h("div", { class: "grow" }, newName), h("div", { class: "grow" }, newCiv), h("button", { type: "button", onclick: add }, "Add")),
     h("p", { class: "muted small" }, `Players don't need an account. Names are remembered in ${house().name} and used for the win count.`)), [
@@ -1425,18 +1484,24 @@ async function endGameDialog(r, openCount, editing = false) {
     : h("input", { type: "text", maxlength: 60, placeholder: "How did they win? (optional)" });
   how.value = res.how || "";
   const note = h("textarea", { rows: 2, value: res.note || "", placeholder: "Anything to remember about this game (optional)" });
+  const draw = h("input", { type: "checkbox", checked: !!res.draw, onchange: () => rows.forEach((x) => { x.win.disabled = draw.checked; if (draw.checked) x.win.checked = false; }) });
+  rows.forEach((x) => { x.win.disabled = draw.checked; });
+  const photos = photoPicker();
   const ok = await dialog(editing ? "Edit result" : "End game", h("div", { class: "stack" },
     ps.length ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Won"), h("th", {}, "Score"))),
       h("tbody", {}, rows.map((x) => h("tr", {}, h("td", {}, playerLabel(x.p), x.p.civ ? h("span", { class: "muted small" }, ` (${x.p.civ})`) : null), h("td", {}, x.win), h("td", {}, x.score)))))
       : h("p", { class: "muted" }, "No players were added, so no winner can be recorded."),
+    ps.length ? h("label", { class: "row" }, draw, h("span", {}, "Draw: nobody won")) : null,
     how, note,
+    h("div", { class: "stack-tight" }, h("span", { class: "small muted" }, "Photo of the final board or a screenshot (optional)"), photos),
     !editing && openCount ? h("p", { class: "small" }, `${openCount} decision(s) are marked "decide after the game". They'll wait in the To decide list.`) : null,
     !editing ? h("p", { class: "muted small" }, "After ending, the room becomes read-only. A house admin can reopen it.") : null), [
     { label: editing ? "Save result" : "End game", class: "primary", run: async () => {
       const scores = {};
       rows.forEach((x) => { if (x.score.value.trim()) scores[x.p.playerId] = x.score.value.trim(); });
-      const result = { winners: rows.filter((x) => x.win.checked).map((x) => x.p.playerId), scores, how: how.value.trim(), note: note.value.trim() };
+      const result = { winners: draw.checked ? [] : rows.filter((x) => x.win.checked).map((x) => x.p.playerId), draw: draw.checked, scores, how: how.value.trim(), note: note.value.trim() };
       try {
+        await savePhotos(r, photos.files());
         await updateDoc(hdoc("rooms", r.id), editing ? { result } : { result, status: "ended", endedAt: serverTimestamp(), endedByName: myName() });
         return true;
       } catch (e) { fail(e); return false; }
@@ -1445,12 +1510,85 @@ async function endGameDialog(r, openCount, editing = false) {
   if (ok && !editing) { if (state.activeRoomId === r.id) setActiveRoom(""); toast("Game ended. Result saved."); }
 }
 
+/* Photos: shrunk on the phone to a small JPEG and kept in the database (no extra storage service needed). */
+function photoPicker() {
+  const picked = [];
+  const thumbs = h("div", { class: "thumbs" });
+  const drawThumbs = () => thumbs.replaceChildren(...picked.map((p, i) => h("div", { class: "thumb" },
+    h("img", { src: p, alt: "Photo to add" }),
+    h("button", { type: "button", class: "thumb-x", "aria-label": "Remove photo", onclick: () => { picked.splice(i, 1); drawThumbs(); } }, "×"))));
+  const onFiles = async (input) => {
+    for (const f of Array.from(input.files || [])) {
+      if (picked.length >= 6) { toast("Up to 6 photos per game."); break; }
+      try { picked.push(await shrinkImage(f)); } catch { toast(`Couldn't read ${f.name}.`); }
+    }
+    input.value = ""; drawThumbs();
+  };
+  const camera = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true, onchange: (e) => onFiles(e.target) });
+  const gallery = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true, onchange: (e) => onFiles(e.target) });
+  const el = h("div", { class: "stack-tight" },
+    h("div", { class: "row" },
+      h("button", { type: "button", onclick: () => camera.click() }, "📷 Take a photo"),
+      h("button", { type: "button", onclick: () => gallery.click() }, "🖼 Picture or screenshot")),
+    camera, gallery, thumbs);
+  el.files = () => picked.slice();
+  return el;
+}
+async function shrinkImage(file, max = 1600) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    let size = max, q = 0.75, out = "";
+    for (let tries = 0; tries < 6; tries++) {
+      const k = Math.min(1, size / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      out = c.toDataURL("image/jpeg", q);
+      if (out.length < 700000) return out;
+      size = Math.round(size * 0.8); q = Math.max(0.5, q - 0.08);
+    }
+    return out;
+  } finally { URL.revokeObjectURL(url); }
+}
+async function savePhotos(r, list) {
+  for (const data of list) {
+    await addDoc(hcol("rooms", r.id, "photos"), { data, createdBy: uid(), createdByName: myName(), createdAt: serverTimestamp() });
+  }
+}
+function photosPanel(r, photos) {
+  const canAdd = !isGuest() || canRun(r);
+  if (!photos.length && !canAdd) return null;
+  const picker = canAdd ? photoPicker() : null;
+  return h("div", { class: "panel stack" },
+    h("h2", {}, "Photos"),
+    photos.length ? h("div", { class: "thumbs big" }, photos.map((p) => h("div", { class: "thumb" },
+      h("img", { src: p.data, alt: `Photo by ${p.createdByName || "someone"}`, onclick: () => showPhoto(p) }),
+      (isHouseAdmin() || p.createdBy === uid()) ? h("button", { type: "button", class: "thumb-x", "aria-label": "Delete photo", onclick: async () => {
+        if (await confirmBox("Delete this photo?", "", "Delete", true)) deleteDoc(hdoc("rooms", r.id, "photos", p.id)).catch(fail);
+      } }, "×") : null))) : h("p", { class: "muted small" }, "No photos yet."),
+    picker ? h("div", { class: "stack-tight" }, picker,
+      h("div", {}, h("button", { class: "primary", onclick: async () => {
+        const list = picker.files();
+        if (!list.length) return toast("Pick a photo first.");
+        try { await savePhotos(r, list); toast("Photo saved."); route(); } catch (e) { fail(e); }
+      } }, "Save photos"))) : null);
+}
+function showPhoto(p) {
+  const bg = h("div", { class: "photo-view", onclick: () => bg.remove() },
+    h("img", { src: p.data, alt: "Photo" }),
+    h("div", { class: "small" }, `${p.createdByName || ""} · ${fmtDateTime(p.createdAt)} · tap to close`));
+  document.body.append(bg);
+}
+
 async function deleteRoom(r) {
   if (!(await confirmBox("Delete this game room?", "The room, its result and its decisions are deleted. House rules made from it stay.", "Delete", true))) return;
   try {
     const ds = await getDocs(hcol("rooms", r.id, "decisions"));
+    const ph = await getDocs(hcol("rooms", r.id, "photos"));
     const batch = writeBatch(db);
     ds.docs.forEach((d) => batch.delete(d.ref));
+    ph.docs.forEach((d) => batch.delete(d.ref));
     batch.delete(hdoc("rooms", r.id));
     await batch.commit();
     if (state.activeRoomId === r.id) setActiveRoom("");
@@ -1677,6 +1815,11 @@ function linkify(text) {
   });
 }
 
+function askAI(question) {
+  try { sessionStorage.setItem("askPrefill", question); } catch {}
+  go("#/ask");
+}
+
 function viewAsk() {
   if (!AI_ENABLED) return render(h("div", { class: "panel center pad" }, h("p", {}, "The AI assistant isn't switched on for this app.")));
   const turns = chatTurns();
@@ -1718,14 +1861,91 @@ function viewAsk() {
   send.addEventListener("click", ask);
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } });
   drawLog();
+  let prefill = "";
+  try { prefill = sessionStorage.getItem("askPrefill") || ""; sessionStorage.removeItem("askPrefill"); } catch {}
+  if (prefill) setTimeout(() => { input.value = prefill; ask(); }, 0);
   render(h("div", { class: "stack ask" },
     h("div", { class: "spread" }, h("h1", {}, "Ask the rules"),
       h("span", { class: "muted small" }, `${game().name} · house rules: ${rulesetName(selectedSet())}${activeRoom() ? ` · room: ${activeRoom().title}` : ""}`)),
     h("div", { class: "panel stack" }, log,
-      h("div", { class: "row" }, h("div", { class: "grow" }, input), send),
+      h("div", { class: "row" }, h("div", { class: "grow" }, input), voiceControls((said) => { input.value = said; ask(); }), send),
       h("p", { class: "muted small" }, "Answers come from Google Gemini and can be wrong: check the linked pages. Your question and the relevant rule text are sent to Google; on the free tier Google may use them to improve its products, so don't type anything private."),
       turns.length ? h("button", { class: "link small", onclick: () => { turns.length = 0; drawLog(); } }, "Start a new conversation") : null)));
   input.focus();
+}
+
+/* ================================================================== voice */
+
+// Speaking instead of typing. Uses the browser's own speech recognition (Chrome, Edge, Safari);
+// where there is none, records a few seconds and lets Gemini write it down (needs the AI switched on).
+const VOICE_LANGS = [["pl-PL", "Polski"], ["en-US", "English"]];
+function voiceLang() {
+  const saved = localStorage.getItem("voiceLang");
+  if (saved && VOICE_LANGS.some(([c]) => c === saved)) return saved;
+  return (navigator.language || "").toLowerCase().startsWith("pl") ? "pl-PL" : "en-US";
+}
+const voiceLangName = (code = voiceLang()) => VOICE_LANGS.find(([c]) => c === code)?.[1] || "English";
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const canRecord = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
+const voiceAvailable = () => !!SpeechRec || (AI_ENABLED && canRecord());
+
+// A mic button plus a small language picker. onText(text) gets what was said.
+function voiceControls(onText, { onStart } = {}) {
+  if (!voiceAvailable()) return null;
+  const btn = h("button", { type: "button", class: "mic", title: "Speak", "aria-label": "Speak" }, "🎤");
+  const lang = h("select", { class: "mic-lang", "aria-label": "Voice language", onchange: () => { try { localStorage.setItem("voiceLang", lang.value); } catch {} } },
+    VOICE_LANGS.map(([c, n]) => h("option", { value: c }, n)));
+  lang.value = voiceLang();
+  let stop = null;
+  const setBusy = (on, label = "■") => { btn.classList.toggle("on", on); btn.textContent = on ? label : "🎤"; };
+  btn.addEventListener("click", async () => {
+    if (stop) { stop(); return; }
+    onStart?.();
+    if (SpeechRec) {
+      const rec = new SpeechRec();
+      rec.lang = lang.value; rec.interimResults = false; rec.maxAlternatives = 1;
+      let said = "";
+      rec.onresult = (e) => { said = Array.from(e.results).map((r) => r[0].transcript).join(" ").trim(); };
+      rec.onerror = (e) => { if (e.error === "not-allowed") toast("The app isn't allowed to use the microphone. Allow it in the browser's site settings."); else if (e.error !== "no-speech" && e.error !== "aborted") toast(`Voice didn't work (${e.error}).`); };
+      rec.onend = () => { stop = null; setBusy(false); if (said) onText(said); };
+      stop = () => rec.stop();
+      setBusy(true);
+      try { rec.start(); } catch (e) { stop = null; setBusy(false); fail(e); }
+      return;
+    }
+    // No built-in recognition: record, then Gemini transcribes.
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch { toast("The app isn't allowed to use the microphone. Allow it in the browser's site settings."); return; }
+    const chunks = [];
+    const mr = new MediaRecorder(stream);
+    mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    const limit = setTimeout(() => stop?.(), 15000);
+    mr.onstop = async () => {
+      clearTimeout(limit); stream.getTracks().forEach((t) => t.stop()); stop = null;
+      setBusy(true, "…"); btn.disabled = true;
+      try {
+        const ai = await loadAI(fbApp, AI_MODEL);
+        const text = await ai.transcribe(new Blob(chunks, { type: mr.mimeType }), voiceLangName(lang.value));
+        if (text) onText(text); else toast("Didn't catch that. Try again.");
+      } catch (e) { console.error(e); toast("Couldn't turn the recording into text. Try again or type it."); }
+      btn.disabled = false; setBusy(false);
+    };
+    stop = () => mr.state !== "inactive" && mr.stop();
+    setBusy(true);
+    mr.start();
+  });
+  return h("span", { class: "mic-wrap" }, btn, lang);
+}
+
+// Rulebooks are in English: a spoken question in another language becomes English search words (with the AI on).
+async function toSearchWords(text) {
+  if (!AI_ENABLED || voiceLang().startsWith("en")) return text;
+  try {
+    const ai = await loadAI(fbApp, AI_MODEL);
+    const out = await ai.json(`Turn this question about the board game "${game()?.name || ""}" into 2-6 English search keywords as they would appear in an English rulebook. Reply as JSON: {"keywords": "word word word"}.\nQuestion: ${text}`);
+    return String(out.keywords || text);
+  } catch { return text; }
 }
 
 /* ================================================================== stats */
@@ -1735,9 +1955,10 @@ function viewStats() {
   const t = {};
   for (const r of rooms) {
     for (const p of r.players || []) {
-      if (p.guest) continue;
-      const row = (t[p.playerId] ||= { name: p.name, games: 0, wins: 0, last: null, civs: {} });
+      if (p.guest || p.npc) continue;
+      const row = (t[p.playerId] ||= { name: p.name, games: 0, wins: 0, draws: 0, last: null, civs: {} });
       row.games++;
+      if (r.result?.draw) row.draws++;
       if ((r.result?.winners || []).includes(p.playerId)) { row.wins++; if (p.civ) row.civs[p.civ] = (row.civs[p.civ] || 0) + 1; }
       const d = toDate(r.endedAt) || (r.date ? new Date(r.date) : null);
       if (d && (!row.last || d > row.last)) row.last = d;
@@ -1747,11 +1968,11 @@ function viewStats() {
   const rows = Object.values(t).sort((a, b) => b.wins - a.wins || (b.wins / b.games) - (a.wins / a.games) || a.name.localeCompare(b.name));
   render(h("div", { class: "stack" },
     h("h1", {}, `Wins: ${house().name}`),
-    h("p", { class: "muted" }, `${game().name} · ${rooms.length} finished game(s). Only games ended with "End game" count. Guest accounts aren't counted.`),
+    h("p", { class: "muted" }, `${game().name} · ${rooms.length} finished game(s). Only games ended with "End game" count. Guest accounts and NPCs (like the Borg) aren't counted; if the Borg win, nobody gets a win.`),
     h("div", { class: "panel scroll-x" }, rows.length ? h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Wins"), h("th", {}, "Games"), h("th", {}, "Win rate"), h("th", {}, "Won with"), h("th", {}, "Last game"))),
+      h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Wins"), h("th", {}, "Games"), h("th", {}, "Draws"), h("th", {}, "Win rate"), h("th", {}, "Won with"), h("th", {}, "Last game"))),
       h("tbody", {}, rows.map((x) => h("tr", {},
-        h("td", {}, x.name), h("td", {}, h("strong", {}, x.wins)), h("td", {}, x.games),
+        h("td", {}, x.name), h("td", {}, h("strong", {}, x.wins)), h("td", {}, x.games), h("td", {}, x.draws || "–"),
         h("td", {}, x.games ? `${Math.round((100 * x.wins) / x.games)}%` : "–"),
         h("td", { class: "small" }, Object.entries(x.civs).sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} ×${n}`).join(", ")),
         h("td", { class: "small" }, fmtDate(x.last))))))
@@ -1759,7 +1980,7 @@ function viewStats() {
     h("div", { class: "panel stack" }, h("h2", {}, "Recent results"),
       rooms.length ? h("div", { class: "list" }, rooms.slice(0, 20).map((r) => h("div", { class: "item" },
         h("a", { class: "title", href: `#/rooms/${r.id}` }, r.title), " ",
-        h("span", { class: "muted small" }, `${fmtDate(r.endedAt || r.date)} · ${winnersText(r) ? `won by ${winnersText(r)}` : "no winner recorded"}`))))
+        h("span", { class: "muted small" }, `${fmtDate(r.endedAt || r.date)} · ${winnersText(r) === "draw" ? "draw" : winnersText(r) ? `won by ${winnersText(r)}` : "no winner recorded"}`))))
         : h("p", { class: "muted small" }, "None yet."))));
 }
 
@@ -1934,7 +2155,11 @@ if (String(firebaseConfig.apiKey || "").startsWith("PASTE")) {
     $("who").hidden = !user;
     $("guest-nav").hidden = true; $("signout").textContent = "Sign out";
     if (user) {
-      try { state.profile = await ensureProfile(user); } catch (e) { fail(e); }
+      render(h("p", { class: "muted center pad" }, user.metadata?.creationTime === user.metadata?.lastSignInTime ? "Creating your account…" : "Signing you in…"));
+      try {
+        state.profile = await Promise.race([ensureProfile(user), new Promise((_, rej) => setTimeout(() => rej(new Error(
+          navigator.onLine ? "Can't reach the database. Check that the Firestore database exists and its rules are published, then reload." : "You're offline and this phone hasn't loaded your account yet. Connect once, then it works offline.")), 20000))]);
+      } catch (e) { fail(e); }
       $("who-name").textContent = `${myDisplayName()}${isAppAdmin() ? " · app admin" : ""}`;
     }
     drawNav(); drawPickers();
