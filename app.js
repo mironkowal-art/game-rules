@@ -421,6 +421,7 @@ function selectHouse(id) {
 }
 function selectGame(id) {
   if (id === state.gameId) return;
+  avatarCache.gid = null;
   state.gameId = id; localStorage.setItem("gameId", id);
   state.pagesFor = null;
   restartHouse(); drawPickers(); go("#/rules");
@@ -547,6 +548,7 @@ function parseRoute() {
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 
 async function route() {
+  if (avatarCache.gid !== state.gameId && state.gameId && approved()) loadAvatars().then(() => { if (Object.keys(avatarCache.map).length) route(); });
   stopListeners(state.viewSubs);
   const r = parseRoute();
   if (r.name === "guest") return viewGuestJoin(r.id, r.sub, r.params);
@@ -1579,7 +1581,7 @@ function setupPanel(r) {
   const sheet = players.map((p) => {
     const f = su.factions?.[p.civ];
     return h("div", { class: "setup-player" },
-      h("strong", {}, playerLabel(p)), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : h("span", { class: "muted small" }, " · no faction yet"),
+      p.civ ? avatar(p.civ, 30) : null, " ", h("strong", {}, playerLabel(p)), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : h("span", { class: "muted small" }, " · no faction yet"),
       p.color ? h("span", { class: "muted small" }, ` · ${p.color}`) : null,
       f ? h("ul", { class: "small" },
         f.commands != null ? h("li", {}, `${f.commands} Commands · Warp Speed ${f.warp} · ${f.ascendancy || 1} Ascendancy`) : null,
@@ -1676,11 +1678,41 @@ function guestLinkBlock(r) {
       h("button", { class: "link", onclick: () => updateDoc(hdoc("rooms", r.id), { guestCode: randomCode() }).then(() => toast("New guest link made. The old one no longer works.")).catch(fail) }, "Make a new guest link")));
 }
 
+/* Faction avatars: a picture the app admin uploaded for that faction, or else a badge drawn by the app. */
+const avatarCache = { gid: null, map: {} };
+async function loadAvatars() {
+  if (avatarCache.gid === state.gameId) return;
+  avatarCache.gid = state.gameId; avatarCache.map = {};
+  try {
+    const s = await getDocs(query(collection(db, "avatars"), where("game", "==", state.gameId)));
+    s.docs.forEach((d) => { avatarCache.map[d.data().name] = d.data().data; });
+  } catch { /* none yet */ }
+}
+const PALETTE = ["#4F8EF7", "#E5534B", "#3FB97F", "#E8A33D", "#A371F7", "#2BB3C0", "#D16BA5", "#8C9A3B", "#C9713D", "#6E7BD9", "#3E9E5A", "#B5494F"];
+function avatarColor(name) {
+  const set = game()?.civColors?.[name];
+  if (set) return set;
+  let h2 = 0; for (const ch of name) h2 = (h2 * 31 + ch.charCodeAt(0)) >>> 0;
+  return PALETTE[h2 % PALETTE.length];
+}
+function initials(name) {
+  const words = name.replace(/[()]/g, "").split(/\s+/).filter((w) => w && !/^(the|of|and|i|z|w|ród|plemię)$/i.test(w));
+  const pick = words.length > 1 && /^(United|Star|Empire|Union|Confederacy|Alliance|Hegemony|Assembly|Command|Republic|Syndicate)$/i.test(words[0]) ? words.slice(1) : words;
+  return (pick.slice(0, 2).map((w) => w[0]).join("") || "?").toUpperCase();
+}
+function avatar(name, size = 28) {
+  if (!name) return null;
+  const pic = avatarCache.map[name];
+  if (pic) return h("img", { class: "avatar", src: pic, alt: name, title: name, width: size, height: size });
+  const el = h("span", { class: "avatar badge", title: name, style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.4)}px;background:${avatarColor(name)}` }, initials(name));
+  return el;
+}
+
 function playersBlock(r) {
   const ps = r.players || [];
   if (!ps.length) return h("p", { class: "muted small" }, "No players added yet.");
   return h("div", { class: "chips" }, ps.map((p) => h("span", { class: "player-chip" + ((r.result?.winners || []).includes(p.playerId) ? " winner" : "") },
-    playerLabel(p), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : null,
+    p.civ || p.npc ? avatar(p.civ || p.name, 22) : null, playerLabel(p), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : null,
     r.result?.scores?.[p.playerId] ? h("span", { class: "muted" }, ` · ${r.result.scores[p.playerId]}`) : null)));
 }
 function resultBlock(r) {
@@ -2421,7 +2453,7 @@ function viewStats() {
       h("tbody", {}, rows.map((x) => h("tr", {},
         h("td", {}, x.npc ? h("span", { class: "muted" }, x.name) : x.name), h("td", {}, h("strong", {}, x.wins)), h("td", {}, x.games), h("td", {}, x.draws || "–"),
         h("td", {}, x.games ? `${Math.round((100 * x.wins) / x.games)}%` : "–"),
-        h("td", { class: "small" }, Object.entries(x.civs).sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} ×${n}`).join(", ")),
+        h("td", { class: "small" }, Object.entries(x.civs).sort((a, b) => b[1] - a[1]).map(([c, n]) => h("span", { class: "won-with" }, avatar(c, 20), ` ${c} ×${n}`))),
         h("td", { class: "small" }, fmtDate(x.last))))))
       : h("p", { class: "muted" }, "No finished games yet.")),
     h("div", { class: "panel stack" }, h("h2", {}, "Recent results"),
@@ -2458,7 +2490,46 @@ async function viewAccounts() {
 
 let importing = false;
 let importMsg = "";
+function allFactionNames() {
+  const names = [...(game()?.civs || []), ...components().flatMap((c) => c.civs || []), ...components().flatMap((c) => c.npcPlayers || [])];
+  return [...new Set(names)];
+}
+function avatarAdminPanel() {
+  const names = allFactionNames();
+  if (!names.length) return null;
+  return h("div", { class: "panel stack" },
+    h("h2", {}, `${game().name}: faction pictures`),
+    h("p", { class: "small muted" }, "Each faction gets a coloured badge automatically. Upload your own picture to replace it (it's cut to a square and shrunk; everyone in the app sees it)."),
+    h("div", { class: "avatar-grid" }, names.map((n) => {
+      const input = h("input", { type: "file", accept: "image/*", hidden: true, onchange: async () => {
+        const f = input.files[0]; if (!f) return;
+        try {
+          const data = await squareImage(f, 256);
+          await setDoc(doc(db, "avatars", `${state.gameId}__${n.toLowerCase().replace(/[^a-z0-9ąćęłńóśźż]+/g, "-")}`), { game: state.gameId, name: n, data });
+          avatarCache.gid = null; await loadAvatars(); toast("Picture saved."); route();
+        } catch (e) { fail(e); }
+      } });
+      return h("div", { class: "avatar-cell" }, avatar(n, 56), h("div", { class: "small" }, n),
+        h("div", { class: "row" }, h("button", { class: "small-btn", onclick: () => input.click() }, avatarCache.map[n] ? "Change" : "Upload"),
+          avatarCache.map[n] ? h("button", { class: "small-btn danger", onclick: async () => {
+            await deleteDoc(doc(db, "avatars", `${state.gameId}__${n.toLowerCase().replace(/[^a-z0-9ąćęłńóśźż]+/g, "-")}`)).catch(fail);
+            avatarCache.gid = null; await loadAvatars(); route();
+          } }, "Remove") : null), input);
+    })));
+}
+async function squareImage(file, size) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    const c = document.createElement("canvas"); c.width = c.height = size;
+    c.getContext("2d").drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
+    return c.toDataURL("image/webp", 0.8);
+  } finally { URL.revokeObjectURL(url); }
+}
+
 async function viewAdmin() {
+  await loadAvatars();
   const file = h("input", { type: "file", accept: ".json,application/json" });
   const status = h("p", { class: "small muted" }, importMsg);
   const counts = {};
@@ -2488,6 +2559,7 @@ async function viewAdmin() {
         route();
       } }, "Import")),
       status),
+    game() ? avatarAdminPanel() : null,
     h("div", { class: "panel stack" },
       h("h2", {}, "Backups"),
       h("p", { class: "small" }, "Download everything in the houses you belong to: rule sets, house rules with history, game rooms with decisions and results, and player names."),
@@ -2573,6 +2645,7 @@ async function importRules(data, progress) {
     components: g.components || [],
     toc: g.toc || [],
     officialName: g.officialName || "",
+    civColors: g.civColors || {},
     setup: g.setup || null,
     colors: g.colors || [],
     playerCount: g.playerCount || null,
