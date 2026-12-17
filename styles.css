@@ -194,3 +194,12 @@ a.chip.on { color: #08121c; }
 .vote-row.won { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .log-row { border-bottom: 1px solid var(--line); padding: .55rem 0; }
 .log-row:last-child { border-bottom: 0; }
+
+details.setup > summary { cursor: pointer; list-style: none; }
+details.setup > summary::-webkit-details-marker { display: none; }
+h2.inline { display: inline; }
+.setup-steps { margin: .2rem 0 .2rem 1.2rem; padding: 0; }
+.setup-steps li { margin: .2rem 0; }
+.setup-player { padding: .45rem 0; border-bottom: 1px solid var(--line); }
+.setup-player:last-child { border-bottom: 0; }
+.setup-player ul { margin: .25rem 0 0 1.1rem; padding: 0; }

@@ -1488,6 +1488,77 @@ async function viewRoom(id) {
   }, fail));
 }
 
+/* Setup sheet shown in a new room: how to set up the table and what each player starts with. */
+function setupOptions(r) {
+  const comps = Array.isArray(r.components) ? r.components : houseOwnedIds();
+  const built = (game()?.setup?.boards || []).filter((b) => !b.component || comps.includes(b.component));
+  const custom = (house()?.setups?.[state.gameId] || []).map((c, i) => ({ id: `custom-${i}`, name: `${c.name} (ours)`, steps: c.steps, custom: true, index: i }));
+  return [...built, ...custom];
+}
+function setupPanel(r) {
+  const su = game().setup;
+  const run = canRun(r);
+  const opts = setupOptions(r);
+  const chosen = opts.find((o) => o.id === r.setupBoard) || opts[0];
+  const det = h("details", { class: "setup", open: !r.setupDone });
+  const sel = h("select", { "aria-label": "Galaxy setup", disabled: !run, onchange: () => updateDoc(hdoc("rooms", r.id), { setupBoard: sel.value }).catch(fail) },
+    opts.map((o) => h("option", { value: o.id }, o.name)));
+  sel.value = chosen?.id || "";
+  const steps = (o) => h("ol", { class: "setup-steps" }, (o.steps || []).map((x) => h("li", {}, x)));
+  const players = (r.players || []).filter((p) => !p.npc);
+  const sheet = players.map((p) => {
+    const f = su.factions?.[p.civ];
+    return h("div", { class: "setup-player" },
+      h("strong", {}, playerLabel(p)), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : h("span", { class: "muted small" }, " · no faction yet"),
+      p.color ? h("span", { class: "muted small" }, ` · ${p.color}`) : null,
+      f ? h("ul", { class: "small" },
+        f.commands != null ? h("li", {}, `${f.commands} Commands · Warp Speed ${f.warp} · ${f.ascendancy || 1} Ascendancy`) : null,
+        f.advancement ? h("li", {}, `Starting Advancement: ${f.advancement}`) : null,
+        (f.items || []).map((n) => h("li", {}, n)),
+        (f.notes || []).map((n) => h("li", {}, n)), f.refs?.length ? h("li", {}, refLinks(f.refs)) : null) : null);
+  });
+  append(det, [
+    h("summary", {}, h("h2", { class: "inline" }, "Setup"), r.setupDone ? h("span", { class: "muted small" }, " · done (tap to show)") : null),
+    h("div", { class: "stack" },
+      h("div", { class: "stack-tight" },
+        h("h3", {}, "The galaxy"),
+        h("div", { class: "row" }, sel,
+          run && isHouseAdmin() ? h("button", { class: "small-btn", onclick: () => customSetupDialog() }, "＋ Our own setup") : null,
+          chosen?.custom && isHouseAdmin() ? h("button", { class: "small-btn danger", onclick: () => deleteCustomSetup(chosen.index) }, "Delete this setup") : null),
+        steps(chosen && (chosen.id === "standard" || chosen.custom) ? chosen : (su.boards || [])[0] || { steps: [] }),
+        chosen && chosen.id !== "standard" && !chosen.custom ? [h("p", { class: "small muted" }, `Then, for ${chosen.name}:`), steps(chosen)] : null,
+        chosen?.refs ? refLinks(chosen.refs) : null),
+      h("div", { class: "stack-tight" },
+        h("h3", {}, su.everyone?.title || "Everyone starts with"),
+        h("ul", { class: "small" }, (su.everyone?.items || []).map((x) => h("li", {}, x))), refLinks(su.everyone?.refs)),
+      h("div", { class: "stack-tight" },
+        h("h3", {}, "Each player"),
+        players.length ? sheet : h("p", { class: "muted small" }, "Add players (and their factions) to see what each one starts with."),
+        players.some((p) => !p.civ) && run ? h("div", {}, h("button", { class: "small-btn", onclick: () => playersDialog(r) }, "Set factions")) : null),
+      run ? h("div", {}, h("button", { onclick: () => updateDoc(hdoc("rooms", r.id), { setupDone: !r.setupDone }).catch(fail) }, r.setupDone ? "Show setup again" : "Setup done, hide this")) : null)]);
+  return det;
+}
+async function customSetupDialog() {
+  const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. Small table, 4 players" });
+  const text = h("textarea", { rows: 8, placeholder: "One step per line" });
+  const ok = await dialog("Our own galaxy setup", h("div", { class: "stack" },
+    h("p", { class: "small muted" }, "Saved for this house and game. It shows up in the setup list of every new room."),
+    h("label", {}, "Name", name), h("label", {}, "Steps", text)), [
+    { label: "Save", class: "primary", run: async () => {
+      const steps = text.value.split("\n").map((x) => x.trim()).filter(Boolean);
+      if (!name.value.trim() || !steps.length) { toast("Give it a name and at least one step."); return false; }
+      const list = [...(house().setups?.[state.gameId] || []), { name: name.value.trim(), steps }];
+      try { await updateDoc(doc(db, "houses", state.houseId), { [`setups.${state.gameId}`]: list }); return true; } catch (e) { fail(e); return false; }
+    } },
+    { label: "Cancel", value: null }]);
+  if (ok) toast("Setup saved.");
+}
+async function deleteCustomSetup(i) {
+  if (!(await confirmBox("Delete this setup?", "Rooms that used it fall back to the standard setup.", "Delete", true))) return;
+  const list = [...(house().setups?.[state.gameId] || [])]; list.splice(i, 1);
+  updateDoc(doc(db, "houses", state.houseId), { [`setups.${state.gameId}`]: list }).catch(fail);
+}
+
 function roomContent(r, decisions) {
   const live = isLive(r);
   const run = canRun(r);
@@ -1512,6 +1583,7 @@ function roomContent(r, decisions) {
       run && !isGuest() ? guestLinkBlock(r) : null,
       !live && isGuest() ? h("p", { class: "muted" }, "This game has ended. Thanks for playing!") : null,
       !live && r.result ? resultBlock(r) : null,
+      live && game()?.setup ? setupPanel(r) : null,
       !live && isHouseAdmin() ? h("div", { class: "row" },
         h("button", { onclick: () => endGameDialog(r, open, true) }, "Edit result"),
         h("button", { onclick: () => updateDoc(hdoc("rooms", r.id), { status: "live" }).then(() => toast("Room reopened.")).catch(fail) }, "Reopen room"),
@@ -1559,7 +1631,12 @@ async function playersDialog(r) {
     append(rows, list.length ? list.map((p, i) => {
       if (p.npc) return h("div", { class: "row" }, h("strong", { class: "grow" }, playerLabel(p)), h("span", { class: "grow muted small" }, "Played by the game (comes with the add-on)"));
       const civ = h("input", { type: "text", value: p.civ || "", list: "civ-options", placeholder: "Civilization / faction", oninput: () => (p.civ = civ.value.trim()) });
-      return h("div", { class: "row" }, h("strong", { class: "grow" }, playerLabel(p)), h("div", { class: "grow" }, civ),
+      const colors = game()?.colors || [];
+      const color = colors.length ? h("select", { "aria-label": "Colour", onchange: () => (p.color = color.value) },
+        h("option", { value: "" }, "Colour…"), colors.map((c) => h("option", { value: c, disabled: list.some((x) => x !== p && x.color === c) }, c))) : null;
+      if (color) color.value = p.color || "";
+      return h("div", { class: "row" }, h("strong", { class: "grow" }, playerLabel(p)),
+        (game()?.civs || []).length || components().length ? h("div", { class: "grow" }, civ) : null, color,
         h("button", { class: "danger", type: "button", onclick: () => { list.splice(i, 1); drawRows(); } }, "Remove"));
     }) : h("p", { class: "muted small" }, "No players yet."));
   };
@@ -2384,6 +2461,9 @@ async function importRules(data, progress) {
     name: g.name, short: g.short || g.name, books: g.books || [], civs: g.civs || [], victoryTypes: g.victoryTypes || [],
     components: g.components || [],
     toc: g.toc || [],
+    setup: g.setup || null,
+    colors: g.colors || [],
+    playerCount: g.playerCount || null,
     openQuestions: g.openQuestions || [],
     notes: (g.notes || []).map((n) => ({ title: n.title, text: n.text, refs: n.refs || [], ...(n.component ? { component: n.component } : {}) })),
     starterRules: (data.houseRules || []).map((r) => ({ title: r.title, body: r.body, refs: r.refs || [], tags: r.tags || [], ...(r.component ? { component: r.component } : {}) })),
