@@ -915,7 +915,7 @@ async function viewJoin(hid, code) {
 
 /* ================================================================== rules */
 
-const rulesUi = { q: "", book: "", showAll: false, question: "", open: {} };
+const rulesUi = { q: "", book: "", showAll: false, question: "", open: {}, view: (() => { try { return localStorage.getItem("pageView2") || "text"; } catch { return "text"; } })() };
 
 async function viewRules(currentKey, params) {
   if (params.has("q")) rulesUi.q = params.get("q");
@@ -1036,11 +1036,21 @@ async function viewRules(currentKey, params) {
         AI_ENABLED ? h("a", { class: "btn", href: "#/ask" }, "Ask the AI") : null,
         isHouseAdmin() ? h("a", { class: "btn", href: `#/rule/new?set=${encodeURIComponent(setId)}&refs=${encodeURIComponent(`${p.book} ${p.page}`)}`, title: `Adds a house rule to “${rulesetName(setId)}”. The official text stays as it is.` }, "Write a house rule") : null),
       h("p", { class: "muted small" }, `Decisions go to your house's decision log, and house rules go to the rule set “${rulesetName(setId)}”. Both show up on this page, but the official text never changes.`),
-      h("div", { class: "panel" },
-        h("div", { class: "spread small" },
-          h("span", { class: "muted" }, `Official text${game().source ? ` (${game().source})` : ""}. Never changed by your house.`),
-          hasPictures() && (game()?.pictureBooks || {})[p.book] ? h("a", { class: "btn small-btn", href: `#/books/${p.book}/${p.page}` }, "📖 Open this page in the Rulebooks") : null),
-        h("div", { class: "official md" }, p.text?.trim() ? mdBlocks(p.text, rulesUi.q, p.book) : h("p", { class: "muted" }, "(This page is pictures only. Open it in the Rulebooks.)"))),
+      (() => {
+        const pics = hasPictures() && !!(game()?.pictureBooks || {})[p.book];
+        const showPic = pics && rulesUi.view === "picture";
+        const setView = (v) => { rulesUi.view = v; try { localStorage.setItem("pageView2", v); } catch {} drawReader(); };
+        return [
+          pics ? h("div", { class: "row toggle" },
+            h("button", { class: "chip" + (!showPic ? " on" : ""), onclick: () => setView("text") }, "Text"),
+            h("button", { class: "chip" + (showPic ? " on" : ""), onclick: () => setView("picture") }, "Original page")) : null,
+          showPic
+            ? h("div", { class: "panel" }, pictureBox(p.book, p.page, `${bookById(p.book)?.title || p.book}, page ${p.page}`))
+            : h("div", { class: "panel" },
+              h("p", { class: "muted small" }, `Official text${game().source ? ` (${game().source})` : ""}. Never changed by your house.`),
+              h("div", { class: "official md" }, p.text?.trim() ? mdBlocks(p.text, rulesUi.q, p.book) : h("p", { class: "muted" }, pics ? "(This page is pictures only. Switch to \u201cOriginal page\u201d.)" : "(This page is pictures only.)"))),
+        ];
+      })(),
     ]);
   };
   let t;
@@ -1059,6 +1069,7 @@ async function viewRules(currentKey, params) {
           searchBox.value = words; rulesUi.q = words; rulesUi.question = said; drawResults(); drawReader();
         })),
       chips,
+      (game()?.extraBooks || []).length && hasPictures() ? h("div", { class: "row small" }, (game().extraBooks || []).map((b) => h("a", { class: "btn small-btn", href: `#/books/${b.id}/1` }, `📖 ${b.title || b.short || b.id}`))) : null,
       hiddenCount ? h("label", { class: "row small muted" },
         h("input", { type: "checkbox", checked: rulesUi.showAll, onchange: (e) => { rulesUi.showAll = e.target.checked; route(); } }),
         h("span", {}, `Show ${hiddenCount} page(s) for add-ons not in use`)) : null,
@@ -2572,7 +2583,7 @@ async function viewAdmin() {
         h("td", { class: "small muted" }, g.importedAt ? `imported ${fmtDate(g.importedAt)}` : ""),
         h("td", { class: "small muted" }, g.source || "", g.lastUpdate ? h("div", {}, `Last replaced ${fmtDate(g.lastUpdate.at)}: ${g.lastUpdate.summary}`) : null)))))
         : h("p", { class: "muted" }, "No games yet."),
-      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. A pictures file (….pictures.json) adds pictures of the original pages for the Rulebooks tab. House rules, rooms and results are never touched."),
+      h("p", { class: "small" }, "Choose a game's rules file (.json) to add the game, or to replace its official text with a newer version. A pictures file (….pictures.json) adds pictures of the original pages (the “Original page” switch in Rules). House rules, rooms and results are never touched."),
       file,
       h("div", {}, h("button", { class: "primary", onclick: async () => {
         if (!file.files[0]) return toast("Choose the rules file first.", true);
@@ -2621,7 +2632,7 @@ async function importPictures(data, progress) {
   const count = Object.values(perBook).reduce((n, r) => n + (r.count || 0), 0);
   await updateDoc(doc(db, "games", gid), { pictureCount: count, pictureBooks: perBook, extraBooks: extra });
   pictureCache.clear();
-  progress(`Done: ${imgs.length} page pictures saved for ${g.name}. They're in the Rulebooks tab.`);
+  progress(`Done: ${imgs.length} page pictures saved for ${g.name}. Switch to “Original page” in Rules to see them.`);
   toast("Pictures imported.");
 }
 
