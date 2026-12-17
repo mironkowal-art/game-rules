@@ -1094,6 +1094,7 @@ function archivedList(setId) {
 }
 
 async function newSetDialog(presetBase = "official", open = true) {
+  if (typeof presetBase !== "string") { presetBase = "official"; open = true; }
   const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. Quick game, Borg night" });
   const desc = h("input", { type: "text", maxlength: 200, placeholder: "What's different (optional)" });
   const base = h("select", {}, sourceList().map((x) => h("option", { value: x.id }, x.name)));
