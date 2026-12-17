@@ -1955,8 +1955,8 @@ function viewStats() {
   const t = {};
   for (const r of rooms) {
     for (const p of r.players || []) {
-      if (p.guest || p.npc) continue;
-      const row = (t[p.playerId] ||= { name: p.name, games: 0, wins: 0, draws: 0, last: null, civs: {} });
+      if (p.guest) continue;
+      const row = (t[p.playerId] ||= { name: p.npc ? playerLabel(p) : p.name, npc: !!p.npc, games: 0, wins: 0, draws: 0, last: null, civs: {} });
       row.games++;
       if (r.result?.draw) row.draws++;
       if ((r.result?.winners || []).includes(p.playerId)) { row.wins++; if (p.civ) row.civs[p.civ] = (row.civs[p.civ] || 0) + 1; }
@@ -1964,15 +1964,15 @@ function viewStats() {
       if (d && (!row.last || d > row.last)) row.last = d;
     }
   }
-  for (const [id, row] of Object.entries(t)) { const pl = state.players.find((x) => x.id === id); if (pl) row.name = pl.name; }
+  for (const [id, row] of Object.entries(t)) { const pl = !row.npc && state.players.find((x) => x.id === id); if (pl) row.name = pl.name; }
   const rows = Object.values(t).sort((a, b) => b.wins - a.wins || (b.wins / b.games) - (a.wins / a.games) || a.name.localeCompare(b.name));
   render(h("div", { class: "stack" },
     h("h1", {}, `Wins: ${house().name}`),
-    h("p", { class: "muted" }, `${game().name} · ${rooms.length} finished game(s). Only games ended with "End game" count. Guest accounts and NPCs (like the Borg) aren't counted; if the Borg win, nobody gets a win.`),
+    h("p", { class: "muted" }, `${game().name} · ${rooms.length} finished game(s). Only games ended with "End game" count. Guest accounts aren't counted. NPCs like the Borg have their own row: when the Borg win, every player lost.`),
     h("div", { class: "panel scroll-x" }, rows.length ? h("table", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", {}, "Wins"), h("th", {}, "Games"), h("th", {}, "Draws"), h("th", {}, "Win rate"), h("th", {}, "Won with"), h("th", {}, "Last game"))),
       h("tbody", {}, rows.map((x) => h("tr", {},
-        h("td", {}, x.name), h("td", {}, h("strong", {}, x.wins)), h("td", {}, x.games), h("td", {}, x.draws || "–"),
+        h("td", {}, x.npc ? h("span", { class: "muted" }, x.name) : x.name), h("td", {}, h("strong", {}, x.wins)), h("td", {}, x.games), h("td", {}, x.draws || "–"),
         h("td", {}, x.games ? `${Math.round((100 * x.wins) / x.games)}%` : "–"),
         h("td", { class: "small" }, Object.entries(x.civs).sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} ×${n}`).join(", ")),
         h("td", { class: "small" }, fmtDate(x.last))))))
