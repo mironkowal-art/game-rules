@@ -198,8 +198,10 @@ service cloud.firestore {
       // Game rooms.
       match /rooms/{roomId} {
         function room() { return get(/databases/$(database)/documents/houses/$(hid)/rooms/$(roomId)).data; }
+        // A room is "prep" (people join, players are set), then "live" (player list locked), then "ended".
+        function open(r) { return r.status in ['prep', 'live']; }
         function runs(r) {
-          return r.status == 'live' && (r.hostUid == request.auth.uid
+          return open(r) && (r.hostUid == request.auth.uid
             || request.auth.uid in r.participants || request.auth.uid in r.get('guests', []));
         }
 
@@ -207,7 +209,7 @@ service cloud.firestore {
 
         allow create: if inHouse(hid)
           && request.resource.data.hostUid == request.auth.uid
-          && request.resource.data.status == 'live'
+          && request.resource.data.status in ['prep', 'live']
           && request.resource.data.participants == []
           && request.resource.data.guests == [];
 
@@ -215,24 +217,30 @@ service cloud.firestore {
           && request.resource.data.get('game', '') == resource.data.get('game', '')
           && (
             houseAdmin(hid)
-            // host or joined members run a live room (players, notes, guest link, ending the game);
+            // host or joined members run the room (players while preparing, notes, guest link, starting and ending the game);
             // who has joined is left alone here: people join only themselves (below)
-            || (inHouse(hid) && runs(resource.data) && request.resource.data.status in ['live', 'ended']
+            // once the game is live the player list is locked and it can't go back to preparing
+            || (inHouse(hid) && runs(resource.data) && request.resource.data.status in ['prep', 'live', 'ended']
                 && request.resource.data.get('participants', []) == resource.data.get('participants', [])
-                && request.resource.data.get('guests', []) == resource.data.get('guests', []))
-            // a house member joins a live room
-            || (inHouse(hid) && resource.data.status == 'live' && onlyChanged(['participants', 'players'])
+                && request.resource.data.get('guests', []) == resource.data.get('guests', [])
+                && (resource.data.status == 'prep'
+                    || (request.resource.data.status != 'prep' && request.resource.data.players == resource.data.players)))
+            // a house member joins: while preparing they add themselves to the players; once live they only follow
+            || (inHouse(hid) && open(resource.data) && onlyChanged(['participants', 'players'])
+                && (resource.data.status == 'prep'
+                    ? (request.resource.data.players.hasAll(resource.data.players) && request.resource.data.players.size() <= resource.data.players.size() + 1)
+                    : request.resource.data.players == resource.data.players)
                 && request.resource.data.participants.hasAll(resource.data.participants)
                 && request.resource.data.participants.removeAll(resource.data.participants).hasOnly([request.auth.uid]))
-            // a guest joins a live room with the current guest code, adding only themselves
+            // a guest joins with the current guest code, adding only themselves (to the players only while preparing)
             || (myRole() == 'guest' && profile().guestHouse == hid && profile().guestRoom == roomId
-                && resource.data.status == 'live'
+                && open(resource.data)
                 && onlyChanged(['guests', 'players', 'lastGuestCode'])
                 && request.resource.data.lastGuestCode == resource.data.guestCode
                 && request.resource.data.guests.hasAll(resource.data.get('guests', []))
                 && request.resource.data.guests.removeAll(resource.data.get('guests', [])).hasOnly([request.auth.uid])
                 && request.resource.data.players.hasAll(resource.data.players)
-                && request.resource.data.players.size() <= resource.data.players.size() + 1)
+                && request.resource.data.players.size() <= resource.data.players.size() + (resource.data.status == 'prep' ? 1 : 0))
           );
 
         allow delete: if houseAdmin(hid);

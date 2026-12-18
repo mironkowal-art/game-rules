@@ -514,7 +514,7 @@ function watchActiveRoom() {
     refreshIf(["rules"]);
   }, () => setActiveRoom(""));
 }
-const activeRoom = () => state.rooms.find((r) => r.id === state.activeRoomId && r.status === "live") || null;
+const activeRoom = () => state.rooms.find((r) => r.id === state.activeRoomId && isLive(r)) || null;
 
 function refreshIf(routes) {
   const r = parseRoute();
@@ -558,7 +558,7 @@ function drawPickers() {
   }
 }
 function updateNavCounts() {
-  const live = state.rooms.filter((r) => r.status === "live").length;
+  const live = state.rooms.filter((r) => isLive(r)).length;
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
@@ -574,7 +574,7 @@ function roomBanner() {
   return h("div", { class: "room-banner" },
     h("span", {}, "Playing in: ", h("strong", {}, r.title), h("span", { class: "muted small" }, ` · rules: ${rulesetName(r.rulesetId)}`)),
     h("span", { class: "row" },
-      h("a", { class: "btn small-btn", href: isGuest() ? "#/room" : `#/rooms/${r.id}` }, "Back to room"),
+      h("a", { class: "btn small-btn primary", href: isGuest() ? "#/room" : `#/rooms/${r.id}` }, "← Back to the game"),
       isGuest() ? null : h("button", { class: "small-btn", onclick: () => { setActiveRoom(""); route(); toast("Left the room on this phone. The game keeps running."); } }, "Leave")));
 }
 
@@ -697,10 +697,11 @@ async function viewGuestJoin(hid, rid, params) {
         if (!state.user) await signInAnonymously(auth);
         await waitFor(() => state.user);
         await setDoc(doc(db, "users", state.user.uid), { name: n, role: "guest", guestHouse: hid, guestRoom: rid, createdAt: serverTimestamp() });
-        await updateDoc(doc(db, "houses", hid, "rooms", rid), {
-          guests: arrayUnion(state.user.uid), lastGuestCode: code,
-          players: arrayUnion({ playerId: `guest-${state.user.uid}`, name: n, civ: "", guest: true }),
-        });
+        const roomRef = doc(db, "houses", hid, "rooms", rid);
+        await updateDoc(roomRef, { guests: arrayUnion(state.user.uid), lastGuestCode: code });
+        // while the room is still being prepared, the guest also goes on the player list
+        const rs = await getDoc(roomRef).catch(() => null);
+        if (rs?.data()?.status === "prep") await updateDoc(roomRef, { lastGuestCode: code, players: arrayUnion({ playerId: `guest-${state.user.uid}`, name: n, civ: "", guest: true }) });
         state.profile = (await getDoc(doc(db, "users", state.user.uid))).data();
         await startGuest();
         go("#/room");
@@ -1445,7 +1446,9 @@ async function viewRuleEdit(id, preset = null) {
 
 /* ================================================================== rooms */
 
-const isLive = (r) => r?.status === "live";
+// Rooms: "prep" (preparing: people join, players and factions are set) → "live" (playing: the player list is locked) → "ended".
+const isLive = (r) => r?.status === "live" || r?.status === "prep";   // open (not finished)
+const isPrep = (r) => r?.status === "prep";
 const inRoom = (r) => !!r && (r.hostUid === uid() || (r.participants || []).includes(uid()) || (r.guests || []).includes(uid()));
 const canRun = (r) => isLive(r) && (isHouseAdmin() || inRoom(r));
 
@@ -1455,7 +1458,7 @@ function viewRoomList() {
   const roomRow = (r) => h("div", { class: "item spread" },
     h("div", { class: "stack-tight" },
       h("a", { class: "title", href: `#/rooms/${r.id}` }, r.title || "Game"),
-      h("div", { class: "muted small" }, isLive(r) ? `Host ${r.hostName || "?"} · started ${fmtTime(r.startedAt)} · rules: ${rulesetName(r.rulesetId)}`
+      h("div", { class: "muted small" }, isLive(r) ? `${isPrep(r) ? "Preparing" : "Playing"} · host ${r.hostName || "?"} · ${isPrep(r) ? "opened" : "started"} ${fmtTime(r.startedAt)} · rules: ${rulesetName(r.rulesetId)}`
         : `${fmtDate(r.date)}${winnersText(r) === "draw" ? " · draw" : winnersText(r) ? ` · won by ${winnersText(r)}` : ""}`),
       (r.players || []).length ? h("div", { class: "small" }, (r.players || []).map((p) => (p.civ ? `${playerLabel(p)} (${p.civ})` : playerLabel(p))).join(", ")) : null),
     isLive(r) ? (inRoom(r) ? h("a", { class: "btn", href: `#/rooms/${r.id}` }, "Open") : h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join")) : null);
@@ -1470,6 +1473,14 @@ function winnersText(r) {
   if (r.result?.draw) return "draw";
   const ids = r.result?.winners || [];
   return (r.players || []).filter((p) => ids.includes(p.playerId)).map(playerLabel).join(" & ");
+}
+
+// A name typed into a game room: a member with an account keeps their own entry; anyone else is a temporary
+// name that only lives in that game (and in Results once it's finished), never in the house's name list.
+function roomPlayerFor(name) {
+  const clean = name.trim().slice(0, 60);
+  const member = state.players.find((x) => x.uid && x.name.toLowerCase() === clean.toLowerCase());
+  return member ? { playerId: member.id, name: member.name } : { playerId: `t-${randomCode()}`, name: clean, temp: true };
 }
 
 async function playerFor(name, withUid = null) {
@@ -1538,7 +1549,7 @@ async function createRoom(title, rulesetId, players = [], comps = roomDefaultIds
   players = withNpcs(players, comps);
   return (await addDoc(hcol("rooms"), {
     ...extra,
-    game: state.gameId, title, date: today(), status: "live", rulesetId, guestCode: randomCode(), components: comps,
+    game: state.gameId, title, date: today(), status: "prep", rulesetId, guestCode: randomCode(), components: comps,
     hostUid: uid(), hostName: myName(), participants: [], guests: [], players, notes: "",
     startedAt: serverTimestamp(), createdAt: serverTimestamp(),
   })).id;
@@ -1578,10 +1589,15 @@ async function newRoomDialog() {
 
 async function joinRoom(r) {
   try {
-    const me = await playerFor(myName(), uid());
-    const players = [...(r.players || [])];
-    if (!players.some((p) => p.playerId === me.id)) players.push({ playerId: me.id, name: me.name, civ: "" });
-    await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players });
+    if (isPrep(r)) {
+      const me = await playerFor(myName(), uid());
+      const players = [...(r.players || [])];
+      if (!players.some((p) => p.playerId === me.id)) players.push({ playerId: me.id, name: me.name, civ: "" });
+      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players });
+    } else {
+      // the game is already being played: follow it, without joining the (locked) player list
+      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()) });
+    }
     setActiveRoom(r.id);
     toast("Joined."); go(`#/rooms/${r.id}`);
   } catch (e) { fail(e); }
@@ -1597,8 +1613,9 @@ async function viewRoom(id) {
     if (a && box.contains(a) && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName)) return;
     box.replaceChildren();
     if (!room) return append(box, h("p", {}, "That game room doesn't exist."));
+    roomUi.redraw = () => { box.replaceChildren(); append(box, roomContent(room, decisions)); const pp = isPrep(room) ? null : photosPanel(room, photos); if (pp) box.append(pp); };
     append(box, roomContent(room, decisions));
-    const pp = photosPanel(room, photos);
+    const pp = isPrep(room) ? null : photosPanel(room, photos);
     if (pp) box.append(pp);
   };
   state.viewSubs.push(onSnapshot(hdoc("rooms", id), (s) => {
@@ -1687,39 +1704,61 @@ async function deleteCustomSetup(i) {
   updateDoc(doc(db, "houses", state.houseId), { [`setups.${state.gameId}`]: list }).catch(fail);
 }
 
+// The room page: a header (state, rules, add-ons, Start / End game), then tabs.
+// Preparing: Players (invite + list) · Table setup. Live: Rules · Decisions · Players · Table setup.
+const roomUi = { tab: {}, redraw: null };
 function roomContent(r, decisions) {
-  const live = isLive(r);
+  const live = isLive(r), prep = isPrep(r);
   const run = canRun(r);
+  const host = r.hostUid === uid() || isHouseAdmin();
   const open = decisions.filter((d) => ["later", "requested"].includes(d.status)).length;
+  const tabs = prep ? [["players", "Players"], ["setup", "Table setup"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`]]
+    : live ? [["rules", "Rules"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`], ["players", "Players"], ["setup", "Table setup"]]
+    : [["players", "Players"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`]];
+  let tab = roomUi.tab[r.id];
+  if (!tabs.some(([k]) => k === tab)) tab = prep ? "players" : live ? "rules" : "players";
+  const pick = (k) => { roomUi.tab[r.id] = k; roomUi.redraw?.(); };
+  const searchIn = h("input", { type: "search", placeholder: "Search the rules (a word or a whole question)", "aria-label": "Search the rules" });
+  const doSearch = () => { const q = searchIn.value.trim(); setActiveRoom(r.id); go(`#/rules?q=${encodeURIComponent(q)}`); };
+  searchIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doSearch(); } });
+  const body = {
+    players: () => prep ? prepPanel(r) : [playersBlock(r),
+      live && isHouseAdmin() && !isGuest() ? h("div", {}, h("button", { class: "link small", onclick: () => playersDialog(r) }, "Edit players (house admin)")) : null,
+      live && run && !isGuest() ? guestLinkBlock(r) : null],
+    setup: () => game()?.setup ? setupPanel(r) : h("p", { class: "muted small" }, "This game has no setup sheet."),
+    rules: () => h("div", { class: "stack" },
+      h("div", { class: "row" }, h("div", { class: "grow" }, searchIn), h("button", { class: "primary", onclick: doSearch }, "Search")),
+      h("div", { class: "row" },
+        h("a", { class: "btn", href: "#/rules", onclick: () => setActiveRoom(r.id) }, "📖 Browse the rules"),
+        AI_ENABLED ? h("a", { class: "btn", href: "#/ask", onclick: () => setActiveRoom(r.id) }, "✨ Ask the AI") : null,
+        isGuest() ? null : h("a", { class: "btn", href: `#/sets/${r.rulesetId || defaultSetId()}`, onclick: () => setActiveRoom(r.id) }, `House rules: ${rulesetName(r.rulesetId)}`)),
+      h("p", { class: "muted small" }, "Anything you open from here has a “← Back to the game” bar at the top.")),
+    decisions: () => h("div", { class: "stack" },
+      run ? h("div", {}, h("button", { onclick: () => logDecisionDialog(r) }, "＋ Log a decision")) : null,
+      open ? h("span", { class: "tag later" }, `${open} to decide after the game`) : null,
+      decisions.length ? decisions.map((d) => decisionCard(r, d)) : h("p", { class: "muted small" }, live ? "Nothing decided yet. When a rules question comes up, log what you agreed here." : "No decisions in this game.")),
+  };
   return [
     h("div", { class: "panel stack" },
       h("div", { class: "spread" }, h("h1", {}, r.title),
-        h("span", { class: `tag ${live ? "live" : ""}` }, live ? "live" : `finished ${fmtDate(r.endedAt || r.date)}`)),
-      h("div", { class: "muted small" }, `${game()?.name || ""} · ${house().name} · host ${r.hostName || "?"} · started ${fmtDateTime(r.startedAt)}`),
+        h("span", { class: `tag ${prep ? "later" : live ? "live" : ""}` }, prep ? "preparing" : live ? "live" : `finished ${fmtDate(r.endedAt || r.date)}`)),
+      h("div", { class: "muted small" }, `${game()?.name || ""} · ${house().name} · host ${r.hostName || "?"} · ${prep ? "opened" : "started"} ${fmtDateTime(r.startedAt)}`),
       h("div", { class: "small" }, "Rules: ", isGuest() ? rulesetName(r.rulesetId) : h("a", { href: `#/sets/${r.rulesetId || defaultSetId()}` }, rulesetName(r.rulesetId)),
         altComp() ? h("span", { class: "muted" }, ` (built on ${sourceName(rulesetBase(r.rulesetId || defaultSetId()))})`) : null),
       Array.isArray(r.components) && components().length ? h("div", { class: "small" }, "Add-ons: ", componentNames(r.components).join(", ") || "base game only") : null,
-      playersBlock(r),
-      live && !inRoom(r) ? h("div", {}, h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join this room")) : null,
-      run && isGuest() ? h("div", { class: "table-buttons two" },
-        h("a", { class: "btn big", href: "#/rules" }, "Search rules"),
-        h("button", { class: "big primary", onclick: () => logDecisionDialog(r) }, "Log a decision")) : null,
-      run && !isGuest() ? h("div", { class: "table-buttons" },
-        h("a", { class: "btn big", href: "#/rules", onclick: () => setActiveRoom(r.id) }, "Search rules"),
-        h("button", { class: "big primary", onclick: () => logDecisionDialog(r) }, "Log a decision"),
-        h("button", { class: "big", onclick: () => playersDialog(r) }, "Players"),
-        h("button", { class: "big", onclick: () => endGameDialog(r, open) }, "End game")) : null,
-      run && !isGuest() ? guestLinkBlock(r) : null,
+      live && !inRoom(r) && !isGuest() ? h("div", {}, h("button", { class: "primary", onclick: () => joinRoom(r) }, prep ? "Join this game" : "Follow this game")) : null,
+      prep && host && run && !isGuest() ? h("div", { class: "row" }, h("button", { class: "primary big", onclick: () => startGame(r) }, "▶ Start game"),
+        isHouseAdmin() ? h("button", { class: "danger", onclick: () => deleteRoom(r) }, "Cancel this room") : null) : null,
+      prep && !host && run ? h("p", { class: "muted small" }, `${r.hostName || "The host"} starts the game when everyone's in.`) : null,
+      live && !prep && run && !isGuest() ? h("div", { class: "row" }, h("span", { class: "grow" }), h("button", { onclick: () => endGameDialog(r, open) }, "🏁 End game")) : null,
       !live && isGuest() ? h("p", { class: "muted" }, "This game has ended. Thanks for playing!") : null,
       !live && r.result ? resultBlock(r) : null,
-      live && game()?.setup ? setupPanel(r) : null,
       !live && isHouseAdmin() ? h("div", { class: "row" },
         h("button", { onclick: () => endGameDialog(r, open, true) }, "Edit result"),
         h("button", { onclick: () => updateDoc(hdoc("rooms", r.id), { status: "live" }).then(() => toast("Room reopened.")).catch(fail) }, "Reopen room"),
         h("button", { class: "danger", onclick: () => deleteRoom(r) }, "Delete room")) : null),
-    h("div", { class: "panel stack" },
-      h("div", { class: "spread" }, h("h2", {}, "Decisions"), open ? h("span", { class: "tag later" }, `${open} to decide after the game`) : null),
-      decisions.length ? decisions.map((d) => decisionCard(r, d)) : h("p", { class: "muted small" }, live ? "Nothing decided yet. Use \"Log a decision\" when a rules question comes up." : "No decisions in this game.")),
+    h("div", { class: "room-tabs", role: "tablist" }, tabs.map(([k, label]) => h("button", { role: "tab", "aria-selected": String(k === tab), class: "room-tab" + (k === tab ? " on" : ""), onclick: () => pick(k) }, label))),
+    h("div", { class: "panel stack" }, body[tab]()),
   ];
 }
 
@@ -1764,12 +1803,90 @@ function avatar(name, size = 28) {
   return el;
 }
 
+/* Preparing a room: invite link, the player list (the host edits it here, saves straight away), table setup, Start. */
+function prepPanel(r) {
+  const run = canRun(r) && !isGuest();
+  const host = r.hostUid === uid() || isHouseAdmin();
+  const roomComps = Array.isArray(r.components) ? r.components : houseOwnedIds();
+  const civs = civsInUse(roomComps);
+  const colors = game()?.colors || [];
+  const save = (players) => updateDoc(hdoc("rooms", r.id), { players }).catch(fail);
+  const current = () => (state.rooms.find((x) => x.id === r.id)?.players || r.players || []).map((p) => ({ ...p }));
+  const link = `${location.origin}${location.pathname}#/guest/${state.houseId}/${r.id}?c=${r.guestCode || ""}`;
+  const ps = r.players || [];
+  const joined = (p) => p.guest || (p.playerId && state.players.find((x) => x.id === p.playerId)?.uid && ((r.participants || []).includes(state.players.find((x) => x.id === p.playerId).uid) || r.hostUid === state.players.find((x) => x.id === p.playerId).uid));
+  const rowFor = (p, i) => {
+    if (p.npc) return h("div", { class: "prep-row" }, avatar(p.name, 30), h("div", { class: "grow" }, h("strong", {}, playerLabel(p)), h("div", { class: "muted small" }, "Played by the game")));
+    const civSel = civs.length ? h("select", { "aria-label": "Faction", disabled: !run, onchange: (e) => { const list = current(); list[i].civ = e.target.value; save(list); } },
+      h("option", { value: "" }, "Faction…"), civs.map((c) => h("option", { value: c, disabled: ps.some((x, j) => j !== i && x.civ === c) }, c))) : null;
+    if (civSel) civSel.value = p.civ || "";
+    const colSel = colors.length ? h("select", { "aria-label": "Colour", disabled: !run, onchange: (e) => { const list = current(); list[i].color = e.target.value; save(list); } },
+      h("option", { value: "" }, "Colour…"), colors.map((c) => h("option", { value: c, disabled: ps.some((x, j) => j !== i && x.color === c) }, c))) : null;
+    if (colSel) colSel.value = p.color || "";
+    return h("div", { class: "prep-row" },
+      avatar(p.civ || p.name, 30),
+      h("div", { class: "grow" }, h("strong", {}, playerLabel(p)), h("div", { class: "muted small" }, joined(p) ? "✓ joined on their phone" : p.temp ? "added by name (just for this game)" : "added by name")),
+      civSel, colSel,
+      run ? h("button", { class: "small-btn danger", "aria-label": `Remove ${p.name}`, onclick: () => { const list = current(); list.splice(i, 1); save(list); } }, "✕") : null);
+  };
+  const roster = h("datalist", { id: "prep-roster" }, state.players.filter((x) => x.uid && !ps.some((p) => p.playerId === x.id)).map((x) => h("option", { value: x.name })));
+  const name = h("input", { type: "text", maxlength: 60, list: "prep-roster", placeholder: "Add a player by name", "aria-label": "Player name" });
+  const add = async () => {
+    const n = name.value.trim(); if (!n) return;
+    try {
+      const p = roomPlayerFor(n);
+      const list = current();
+      if (list.some((x) => x.playerId === p.playerId || (!x.npc && x.name.toLowerCase() === p.name.toLowerCase()))) return toast(`${p.name} is already in this game.`);
+      list.push({ ...p, civ: "" });
+      if (r.randomCivs) dealCivs(list, roomComps, false);
+      name.value = "";
+      await save(list);
+    } catch (e) { fail(e); }
+  };
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  return h("div", { class: "stack prep" },
+    run ? h("div", { class: "panel-inner stack" },
+      h("h2", {}, "1 · Invite people without an account"),
+      h("p", { class: "small muted" }, `Members of ${house().name} don't need this: they see the game under Game rooms and tap Join. For anyone without an account: send them this link, they type a name and they're in. Or just add people by name below.`),
+      h("div", { class: "row" }, h("input", { type: "text", readonly: true, value: link, class: "grow", "aria-label": "Invite link", onfocus: (e) => e.target.select() }),
+        h("button", { onclick: () => navigator.clipboard?.writeText(link).then(() => toast("Link copied.")).catch(() => toast("Copy the link by hand.")) }, "Copy"),
+        navigator.share ? h("button", { onclick: () => navigator.share({ title: r.title, text: `Join our game: ${r.title}`, url: link }).catch(() => {}) }, "Share") : null)) : null,
+    h("div", { class: "panel-inner stack" },
+      h("div", { class: "spread" }, h("h2", {}, `${run ? "2 · " : ""}Players (${ps.filter((p) => !p.npc).length})`), h("span", { class: "muted small" }, run ? "Waiting for people to join…" : "")),
+      ps.length ? h("div", { class: "stack-tight" }, ps.map(rowFor)) : h("p", { class: "muted small" }, "Nobody yet."),
+      run ? [roster, h("div", { class: "row" }, h("div", { class: "grow" }, name), h("button", { onclick: add }, "Add"))] : null,
+      run && civs.length && ps.some((p) => !p.npc) ? h("div", { class: "row" },
+        h("button", { onclick: () => { const list = current(); if (dealCivs(list, roomComps, true)) toast("Not enough factions for everyone."); save(list); } }, "🎲 Deal factions at random"),
+        h("button", { class: "link small", onclick: () => { const list = current(); dealCivs(list, roomComps, false); save(list); } }, "Only fill the empty ones")) : null),
+  );
+}
+
+async function startGame(r) {
+  const roomComps = Array.isArray(r.components) ? r.components : houseOwnedIds();
+  const civs = civsInUse(roomComps);
+  const current = () => (state.rooms.find((x) => x.id === r.id)?.players || r.players || []).map((p) => ({ ...p }));
+    const list = current().filter((p) => !p.npc);
+    if (!list.length && !(await confirmBox("Start without players?", "Nobody is on the player list, so no winner can be recorded.", "Start anyway"))) return;
+    const noCiv = civs.length && !r.randomCivs ? list.filter((p) => !p.civ).map((p) => p.name) : [];
+    if (noCiv.length && !(await confirmBox("Start without factions?", `${noCiv.join(", ")} ${noCiv.length > 1 ? "have" : "has"} no faction yet.`, "Start anyway"))) return;
+    if (!(await confirmBox("Start the game?", "The player list is locked once the game starts. People can still open the link to follow the game.", "Start game"))) return;
+    try {
+      const players = current();
+      if (r.randomCivs && civs.length) dealCivs(players, roomComps, false);  // anyone still without a faction gets one
+      roomUi.tab[r.id] = "rules";
+      await updateDoc(hdoc("rooms", r.id), { status: "live", startedAt: serverTimestamp(), players });
+      toast("Game started. Have fun!");
+    } catch (e) { fail(e); }
+}
+
 function playersBlock(r) {
   const ps = r.players || [];
   if (!ps.length) return h("p", { class: "muted small" }, "No players added yet.");
-  return h("div", { class: "chips" }, ps.map((p) => h("span", { class: "player-chip" + ((r.result?.winners || []).includes(p.playerId) ? " winner" : "") },
-    p.civ || p.npc ? avatar(p.civ || p.name, 22) : null, playerLabel(p), p.civ ? h("span", { class: "muted" }, ` · ${p.civ}`) : null,
-    r.result?.scores?.[p.playerId] ? h("span", { class: "muted" }, ` · ${r.result.scores[p.playerId]}`) : null)));
+  return h("div", { class: "stack-tight" }, h("h2", {}, `Players (${ps.filter((p) => !p.npc).length})`), ps.map((p) => h("div", { class: "prep-row" + ((r.result?.winners || []).includes(p.playerId) ? " winner" : "") },
+    avatar(p.civ || p.name, 30),
+    h("div", { class: "grow" }, h("strong", {}, (r.result?.winners || []).includes(p.playerId) ? "🏆 " : "", playerLabel(p)),
+      h("div", { class: "muted small" }, [p.civ, p.color, p.npc ? "played by the game" : null].filter(Boolean).join(" · "))),
+    r.result?.scores?.[p.playerId] ? h("strong", {}, r.result.scores[p.playerId]) : null)));
 }
 function resultBlock(r) {
   const w = winnersText(r);
@@ -1783,7 +1900,7 @@ async function playersDialog(r) {
   const roomComps = Array.isArray(r.components) ? r.components : houseOwnedIds();
   const list = withNpcs((r.players || []).map((p) => ({ ...p })), roomComps);
   const civList = h("datalist", { id: "civ-options" }, civsInUse(roomComps).map((c) => h("option", { value: c })));
-  const rosterList = h("datalist", { id: "roster-options" }, state.players.map((p) => h("option", { value: p.name })));
+  const rosterList = h("datalist", { id: "roster-options" }, state.players.filter((p) => p.uid).map((p) => h("option", { value: p.name })));
   const rows = h("div", { class: "stack" });
   const drawRows = () => {
     rows.replaceChildren();
@@ -1805,9 +1922,9 @@ async function playersDialog(r) {
     const n = newName.value.trim();
     if (!n) return;
     try {
-      const p = await playerFor(n);
-      if (list.some((x) => x.playerId === p.id)) return toast(`${p.name} is already in this game.`);
-      const entry = { playerId: p.id, name: p.name, civ: newCiv.value.trim() };
+      const p = roomPlayerFor(n);
+      if (list.some((x) => x.playerId === p.playerId || (!x.npc && x.name.toLowerCase() === p.name.toLowerCase()))) return toast(`${p.name} is already in this game.`);
+      const entry = { ...p, civ: newCiv.value.trim() };
       list.push(entry);
       if (r.randomCivs && !entry.civ && dealCivs(list, roomComps, false)) toast("Not enough factions left for everyone.");
       newName.value = ""; newCiv.value = ""; drawRows(); newName.focus();
@@ -1822,7 +1939,7 @@ async function playersDialog(r) {
     r.randomCivs ? h("p", { class: "muted small" }, "This room deals factions at random: new players get one automatically.") : null,
     h("h3", {}, "Add a player"),
     h("div", { class: "row" }, h("div", { class: "grow" }, newName), h("div", { class: "grow" }, newCiv), h("button", { type: "button", onclick: add }, "Add")),
-    h("p", { class: "muted small" }, `Players don't need an account. Names are remembered in ${house().name} and used for the win count.`)), [
+    h("p", { class: "muted small" }, "Players don't need an account. A typed name is only kept for this game and its result.")), [
     { label: "Save players", class: "primary", run: async () => {
       if (newName.value.trim()) await add();
       try { await updateDoc(hdoc("rooms", r.id), { players: list }); toast("Players saved."); return true; } catch (e) { fail(e); return false; }
@@ -2491,7 +2608,8 @@ function viewStats() {
   for (const r of rooms) {
     for (const p of r.players || []) {
       if (p.guest) continue;
-      const row = (t[p.playerId] ||= { name: p.npc ? playerLabel(p) : p.name, npc: !!p.npc, games: 0, wins: 0, draws: 0, last: null, civs: {} });
+      const key = p.temp ? `name:${p.name.toLowerCase()}` : p.playerId;
+      const row = (t[key] ||= { name: p.npc ? playerLabel(p) : p.name, npc: !!p.npc, games: 0, wins: 0, draws: 0, last: null, civs: {} });
       row.games++;
       if (r.result?.draw) row.draws++;
       if ((r.result?.winners || []).includes(p.playerId)) { row.wins++; if (p.civ) row.civs[p.civ] = (row.civs[p.civ] || 0) + 1; }
