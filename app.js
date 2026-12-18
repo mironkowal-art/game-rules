@@ -583,7 +583,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "41";
+const APP_VERSION = "42";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -1954,6 +1954,8 @@ function prepPanel(r) {
       ps.length ? h("div", { class: "stack-tight" }, ps.map(rowFor)) : h("p", { class: "muted small" }, "Nobody yet."),
       run ? [roster, h("div", { class: "row" }, h("div", { class: "grow" }, name), h("button", { onclick: add }, "Add"))] : null,
       inviteList,
+      INVITES_ON && run && !members.length ? h("p", { class: "muted small" }, `Nobody else from ${house().name} to invite yet. Members join the house with the house invite link (`,
+        h("a", { href: "#/house" }, "House page"), "); after that they show up here with an Invite button.") : null,
       orderTools,
       run && civs.length && ps.some((p) => !p.npc) ? h("div", { class: "stack-tight" }, h("div", { class: "row" },
         h("button", { onclick: () => { const list = current(); if (dealCivs(list, roomComps, true)) toast("Not enough factions for everyone."); save(list); } }, "🎲 Random factions for everyone"),
