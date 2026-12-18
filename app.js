@@ -577,11 +577,10 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "34";
+const APP_VERSION = "36";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
-  if (roomsLink?.firstChild) roomsLink.firstChild.textContent = isDarts() ? "Scoreboard " : "Game rooms ";
   const dartsLink = document.querySelector('#nav a[data-route="darts"]');
   if (dartsLink) dartsLink.hidden = state.games.some((g) => g.id === "darts");   // Darts is picked in the game list then
   const v = $("app-version"); if (v) v.textContent = `v${APP_VERSION}`;
@@ -634,9 +633,9 @@ async function route() {
     switch (r.name) {
       case "sets": return viewSets(r.id);
       case "rule": return r.id === "new" ? viewRuleEdit(null) : r.sub === "edit" ? viewRuleEdit(r.id) : viewRule(r.id);
-      case "rooms": return isDarts() ? viewDarts() : r.id ? viewRoom(r.id) : viewRoomList();
+      case "rooms": return r.id ? viewRoom(r.id) : viewRoomList();
       case "decide": return viewDecide();
-      case "stats": return isDarts() ? viewDartsResults() : viewStats();
+      case "stats": { const out = viewStats(); if (isDarts()) appendDartsLeaderboard(); return out; }
       case "ask": return viewAsk();
       case "books": return viewBooks(r.id, r.sub);
       default: return viewRules(r.id, r.params);
@@ -1734,15 +1733,18 @@ function roomContent(r, decisions) {
   const host = r.hostUid === uid() || isHouseAdmin();
   const open = decisions.filter((d) => ["later", "requested"].includes(d.status)).length;
   const tabs = prep ? [["players", "Players"], ["setup", "Table setup"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`]]
-    : live ? [["rules", "Rules"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`], ["players", "Players"], ["setup", "Table setup"]]
+    : live ? [...(isDarts() ? [["scoreboard", "🎯 Scoreboard"]] : []), ["rules", "Rules"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`], ["players", "Players"], ["setup", "Table setup"]]
     : [["players", "Players"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`]];
   let tab = roomUi.tab[r.id];
-  if (!tabs.some(([k]) => k === tab)) tab = prep ? "players" : live ? "rules" : "players";
+  if (!tabs.some(([k]) => k === tab)) tab = prep ? "players" : live ? (isDarts() ? "scoreboard" : "rules") : "players";
   const pick = (k) => { roomUi.tab[r.id] = k; roomUi.redraw?.(); };
   const searchIn = h("input", { type: "search", placeholder: "Search the rules (a word or a whole question)", "aria-label": "Search the rules" });
   const doSearch = () => { const q = searchIn.value.trim(); setActiveRoom(r.id); go(`#/rules?q=${encodeURIComponent(q)}`); };
   searchIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doSearch(); } });
   const body = {
+    scoreboard: () => h("div", { class: "stack" },
+      h("p", {}, "Keep score on this phone. The room's players are already filled in; pick the game (cut-throat, cricket, 501…) and the order, then Start. Every finished game is saved to Results."),
+      h("div", {}, h("a", { class: "btn primary big", href: `#/darts?room=${r.id}`, onclick: () => setActiveRoom(r.id) }, "🎯 Open the scoreboard"))),
     players: () => prep ? prepPanel(r) : [playersBlock(r),
       live && isHouseAdmin() && !isGuest() ? h("div", {}, h("button", { class: "link small", onclick: () => playersDialog(r) }, "Edit players (house admin)")) : null,
       live && run && !isGuest() ? guestLinkBlock(r) : null],
@@ -1824,6 +1826,19 @@ function avatar(name, size = 28) {
   return el;
 }
 
+// What each rulebook says about who goes first (shown under the turn order while preparing).
+const FIRST_PLAYER_HINT = {
+  "star-trek-ascendancy": ["Rulebook (core p.11): everyone draws a Turn Order card, lowest number takes the Turn Order marker. Then play goes around the table.", "rotate"],
+  sta: ["Rulebook (core p.11): everyone draws a Turn Order card, lowest number takes the Turn Order marker. Then play goes around the table.", "rotate"],
+  "dune-imperium": ["Instrukcja (s. 5): wylosujcie, kto zaczyna (znacznik pierwszego gracza). Dalej zgodnie z ruchem wskazówek zegara.", "rotate"],
+  "dune-uprising": ["Instrukcja (s. 5): zaczyna gracz, który wylosuje kartę celu z symbolem pierwszego gracza. Dalej zgodnie z ruchem wskazówek zegara.", "rotate"],
+  revive: ["Instrukcja (s. 6): pierwszego gracza wyłońcie losowo (albo dowolnie).", "rotate"],
+  waterdeep: ["Instrukcja (s. 7): zaczyna gracz, który ostatnio odwiedził inne miasto. Złoto na start: 4, 5, 6… w kolejności gry.", "choose"],
+  darts: ["Rules (p.2): bull-off (closest to the bull starts) or a random order.", "shuffle"],
+};
+const ordinal = (n) => `${n}${["th", "st", "nd", "rd"][(n % 100 >= 11 && n % 100 <= 13) ? 0 : n % 10] || "th"}`;
+function shuffled(list) { return list.map((x) => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map((x) => x[1]); }
+
 /* Preparing a room: invite link, the player list (the host edits it here, saves straight away), table setup, Start. */
 function prepPanel(r) {
   const run = canRun(r) && !isGuest();
@@ -1836,8 +1851,14 @@ function prepPanel(r) {
   const link = `${location.origin}${location.pathname}#/guest/${state.houseId}/${r.id}?c=${r.guestCode || ""}`;
   const ps = r.players || [];
   const joined = (p) => p.guest || (p.playerId && state.players.find((x) => x.id === p.playerId)?.uid && ((r.participants || []).includes(state.players.find((x) => x.id === p.playerId).uid) || r.hostUid === state.players.find((x) => x.id === p.playerId).uid));
+  // The list order is the turn order (seating). NPCs stay at the end.
+  const humans = () => current().filter((p) => !p.npc), npcs = () => current().filter((p) => p.npc);
+  const saveOrder = (hs) => save([...hs, ...npcs()]);
+  const move = (i, d) => { const hs = humans(); const j = i + d; if (j < 0 || j >= hs.length) return; [hs[i], hs[j]] = [hs[j], hs[i]]; saveOrder(hs); };
+  const humanIndex = (p) => ps.filter((x) => !x.npc).indexOf(p);
   const rowFor = (p, i) => {
     if (p.npc) return h("div", { class: "prep-row" }, avatar(p.name, 30), h("div", { class: "grow" }, h("strong", {}, playerLabel(p)), h("div", { class: "muted small" }, "Played by the game")));
+    const k = humanIndex(p), nH = ps.filter((x) => !x.npc).length;
     const civSel = civs.length ? h("select", { "aria-label": "Faction", disabled: !run, onchange: (e) => { const list = current(); list[i].civ = e.target.value; save(list); } },
       h("option", { value: "" }, "Faction…"), civs.map((c) => h("option", { value: c, disabled: ps.some((x, j) => j !== i && x.civ === c) }, c))) : null;
     if (civSel) civSel.value = p.civ || "";
@@ -1845,11 +1866,23 @@ function prepPanel(r) {
       h("option", { value: "" }, "Colour…"), colors.map((c) => h("option", { value: c, disabled: ps.some((x, j) => j !== i && x.color === c) }, c))) : null;
     if (colSel) colSel.value = p.color || "";
     return h("div", { class: "prep-row" },
+      h("span", { class: "order-no" + (k === 0 ? " first" : ""), title: k === 0 ? "Goes first" : `${ordinal(k + 1)} in turn order` }, k === 0 ? "1st" : ordinal(k + 1)),
       avatar(p.civ || p.name, 30),
       h("div", { class: "grow" }, h("strong", {}, playerLabel(p)), h("div", { class: "muted small" }, joined(p) ? "✓ joined on their phone" : p.temp ? "added by name (just for this game)" : "added by name")),
       civSel, colSel,
+      run && nH > 1 ? h("span", { class: "row order-btns" },
+        h("button", { class: "small-btn", "aria-label": `Move ${p.name} up`, disabled: k === 0, onclick: () => move(k, -1) }, "↑"),
+        h("button", { class: "small-btn", "aria-label": `Move ${p.name} down`, disabled: k === nH - 1, onclick: () => move(k, 1) }, "↓")) : null,
       run ? h("button", { class: "small-btn danger", "aria-label": `Remove ${p.name}`, onclick: () => { const list = current(); list.splice(i, 1); save(list); } }, "✕") : null);
   };
+  const hint = FIRST_PLAYER_HINT[state.gameId];
+  const nHumans = ps.filter((p) => !p.npc).length;
+  const orderTools = run && nHumans > 1 ? h("div", { class: "stack-tight" },
+    h("div", { class: "row" },
+      h("button", { class: hint?.[1] === "rotate" ? "primary" : "", onclick: () => { const hs = humans(); const k = Math.floor(Math.random() * hs.length); saveOrder([...hs.slice(k), ...hs.slice(0, k)]); toast(`${hs[k].name} goes first.`); } }, "🎲 Random first player"),
+      h("button", { onclick: () => { const hs = humans(); saveOrder([hs[0], ...shuffled(hs.slice(1))]); } }, `Keep ${humans()[0]?.name || "#1"} first, shuffle the rest`),
+      h("button", { onclick: () => saveOrder(shuffled(humans())) }, "Shuffle everyone")),
+    h("p", { class: "muted small" }, "The list is the turn order (and seating, going around the table). “Random first player” keeps the seating and only picks who starts.", hint ? h("br") : null, hint ? hint[0] : null)) : null;
   const roster = h("datalist", { id: "prep-roster" }, state.players.filter((x) => x.uid && !ps.some((p) => p.playerId === x.id)).map((x) => h("option", { value: x.name })));
   const name = h("input", { type: "text", maxlength: 60, list: "prep-roster", placeholder: "Add a player by name", "aria-label": "Player name" });
   const add = async () => {
@@ -1875,9 +1908,11 @@ function prepPanel(r) {
       h("div", { class: "spread" }, h("h2", {}, `${run ? "2 · " : ""}Players (${ps.filter((p) => !p.npc).length})`), h("span", { class: "muted small" }, run ? "Waiting for people to join…" : "")),
       ps.length ? h("div", { class: "stack-tight" }, ps.map(rowFor)) : h("p", { class: "muted small" }, "Nobody yet."),
       run ? [roster, h("div", { class: "row" }, h("div", { class: "grow" }, name), h("button", { onclick: add }, "Add"))] : null,
-      run && civs.length && ps.some((p) => !p.npc) ? h("div", { class: "row" },
-        h("button", { onclick: () => { const list = current(); if (dealCivs(list, roomComps, true)) toast("Not enough factions for everyone."); save(list); } }, "🎲 Deal factions at random"),
-        h("button", { class: "link small", onclick: () => { const list = current(); dealCivs(list, roomComps, false); save(list); } }, "Only fill the empty ones")) : null),
+      orderTools,
+      run && civs.length && ps.some((p) => !p.npc) ? h("div", { class: "stack-tight" }, h("div", { class: "row" },
+        h("button", { onclick: () => { const list = current(); if (dealCivs(list, roomComps, true)) toast("Not enough factions for everyone."); save(list); } }, "🎲 Random factions for everyone"),
+        h("button", { onclick: () => { const list = current(); if (dealCivs(list, roomComps, false)) toast("Not enough factions left."); save(list); } }, "🎲 Random factions for the rest")),
+        h("p", { class: "muted small" }, "“For the rest” keeps any faction you've already picked (for example one player chooses, the others get random ones).")) : null),
   );
 }
 
@@ -1893,7 +1928,7 @@ async function startGame(r) {
     try {
       const players = current();
       if (r.randomCivs && civs.length) dealCivs(players, roomComps, false);  // anyone still without a faction gets one
-      roomUi.tab[r.id] = "rules";
+      roomUi.tab[r.id] = isDarts() ? "scoreboard" : "rules";
       await updateDoc(hdoc("rooms", r.id), { status: "live", startedAt: serverTimestamp(), players });
       toast("Game started. Have fun!");
     } catch (e) { fail(e); }
@@ -1902,7 +1937,9 @@ async function startGame(r) {
 function playersBlock(r) {
   const ps = r.players || [];
   if (!ps.length) return h("p", { class: "muted small" }, "No players added yet.");
+  let n = 0;
   return h("div", { class: "stack-tight" }, h("h2", {}, `Players (${ps.filter((p) => !p.npc).length})`), ps.map((p) => h("div", { class: "prep-row" + ((r.result?.winners || []).includes(p.playerId) ? " winner" : "") },
+    p.npc ? h("span", { class: "order-no" }, "NPC") : (n++, h("span", { class: "order-no" + (n === 1 ? " first" : "") }, n === 1 ? "1st" : ordinal(n))),
     avatar(p.civ || p.name, 30),
     h("div", { class: "grow" }, h("strong", {}, (r.result?.winners || []).includes(p.playerId) ? "🏆 " : "", playerLabel(p)),
       h("div", { class: "muted small" }, [p.civ, p.color, p.npc ? "played by the game" : null].filter(Boolean).join(" · "))),
@@ -2816,6 +2853,8 @@ async function viewAdmin() {
       } }, "Import")),
       status),
     game() ? avatarAdminPanel() : null,
+    state.games.some((g) => g.id === "darts") ? null : h("div", { class: "panel row" }, h("span", { class: "grow" }, "🎯 Darts isn't in the game list yet."),
+      h("button", { class: "primary", onclick: async (e) => { e.currentTarget.disabled = true; try { await importRules(DARTS_DATA, () => {}); toast("Darts added."); } catch (err) { fail(err); } } }, "Add Darts to the games")),
     AI_ENABLED ? aiModelPanel() : null,
     await backupsPanel()));
 }
@@ -3191,24 +3230,44 @@ const dartsPrefs = () => { try { return JSON.parse(localStorage.getItem("darts-p
 const dartsUi = { mult: 1, history: [], sub: null };
 const MARK = ["", "/", "✕", "ⓧ"];
 
+// The darts page can be opened from a game room (#/darts?room=ID): the room's players are filled in.
+function dartsRoom() { const id = parseRoute().params?.get?.("room") || dartsUi.roomId; return id ? state.rooms.find((r) => r.id === id) || null : null; }
 function viewDarts() {
   stopListeners(state.viewSubs);
+  dartsUi.roomId = parseRoute().params?.get?.("room") || null;
+  dartsUi.setup = null;
   state.viewSubs.push(onSnapshot(hcol("darts"), (snap) => {
     dartsUi.history = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
       .sort((a, b) => (toDate(b.createdAt)?.getTime() || Date.now()) - (toDate(a.createdAt)?.getTime() || Date.now()));
     if (!dartsLoad() && document.querySelector(".darts-setup")) dartsSetup();
   }, () => {}));
   const g = dartsLoad();
-  return g ? dartsBoard(g) : dartsSetup();
+  const room = dartsRoom();
+  if (g && (!room || g.roomId === room.id)) return dartsBoard(g);
+  if (room) return dartsSetup({ mode: dartsPrefs().mode, doubleOut: dartsPrefs().doubleOut, players: (room.players || []).filter((p) => !p.npc).map((p) => ({ name: p.name, playerId: p.temp || p.guest ? null : p.playerId })) });
+  return dartsSetup();
+}
+const dartsBack = () => { const r = dartsRoom(); return r ? h("a", { class: "btn small-btn primary", href: isGuest() ? "#/room" : `#/rooms/${r.id}`, onclick: () => document.body.classList.remove("darts-mode") }, "← Back to the game") : null; };
+
+function appendDartsLeaderboard() {
+  const main = document.getElementById("main"); if (!main) return;
+  const slot = h("div", { class: "stack" }); main.append(slot);
+  state.viewSubs.push(onSnapshot(hcol("darts"), (snap) => {
+    dartsUi.history = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (toDate(b.createdAt)?.getTime() || Date.now()) - (toDate(a.createdAt)?.getTime() || Date.now()));
+    slot.replaceChildren(dartsHistoryPanel());
+  }, () => {}));
 }
 
 function dartsSetup(preset = null) {
   const prefs = dartsPrefs();
-  let mode = preset?.mode || prefs.mode || "cutthroat";
-  let doubleOut = preset?.doubleOut ?? prefs.doubleOut ?? true;
-  let chosen = (preset?.players || prefs.players || []).map((p) => ({ name: p.name, playerId: p.playerId || null }));
+  const from = preset || dartsUi.setup || prefs;   // a redraw (new history) keeps what's on screen
+  let mode = from.mode || prefs.mode || "cutthroat";
+  let doubleOut = from.doubleOut ?? prefs.doubleOut ?? true;
+  let chosen = (from.players || []).map((p) => ({ name: p.name, playerId: p.playerId || null }));
   const box = h("div", { class: "stack" });
   const draw = () => {
+    dartsUi.setup = { mode, doubleOut, players: chosen };
     const modeRow = h("div", { class: "chips" }, Object.entries(DART_MODES).map(([id, m]) =>
       h("button", { class: "chip" + (id === mode ? " on" : ""), onclick: () => { mode = id; draw(); } }, m.label)));
     const known = state.players || [];
@@ -3220,7 +3279,8 @@ function dartsSetup(preset = null) {
     const move = (i, d) => { const j = i + d; if (j < 0 || j >= chosen.length) return; [chosen[i], chosen[j]] = [chosen[j], chosen[i]]; draw(); };
     box.replaceChildren(
       h("div", { class: "panel stack darts-setup" },
-        h("div", { class: "spread" }, h("h2", {}, "🎯 New darts game"),
+        dartsBack(),
+        h("div", { class: "spread" }, h("h2", {}, dartsRoom() ? `🎯 Scoreboard · ${dartsRoom().title}` : "🎯 New darts game"),
           state.games.some((g) => g.id === "darts") ? h("a", { class: "small", href: "#/rules", onclick: () => { if (!isDarts()) selectGame("darts"); } }, "📖 Rules") : null),
         modeRow,
         h("p", { class: "muted small" }, DART_MODES[mode].help),
@@ -3237,10 +3297,12 @@ function dartsSetup(preset = null) {
           h("button", { class: "small-btn", "aria-label": "Move down", onclick: () => move(i, 1) }, "↓"),
           h("button", { class: "small-btn", "aria-label": "Remove", onclick: () => { chosen.splice(i, 1); draw(); } }, "✕")))) : h("p", { class: "muted small" }, "Pick players above or add names."),
         h("div", { class: "row" },
-          chosen.length > 1 ? h("button", { onclick: () => { chosen = chosen.map((c) => [Math.random(), c]).sort((a, b) => a[0] - b[0]).map((x) => x[1]); draw(); } }, "🎲 Shuffle order") : null,
+          chosen.length > 1 ? h("button", { onclick: () => { chosen = shuffled(chosen); draw(); } }, "🎲 Shuffle order") : null,
+          chosen.length > 2 ? h("button", { onclick: () => { chosen = [chosen[0], ...shuffled(chosen.slice(1))]; draw(); } }, `Keep ${chosen[0].name} first, shuffle the rest`) : null,
+          chosen.length > 1 ? h("button", { onclick: () => { const k = Math.floor(Math.random() * chosen.length); chosen = [...chosen.slice(k), ...chosen.slice(0, k)]; draw(); toast(`${chosen[0].name} throws first.`); } }, "🎲 Random first") : null,
           h("button", { class: "primary", disabled: !chosen.length, onclick: () => {
             try { localStorage.setItem("darts-prefs", JSON.stringify({ mode, doubleOut, players: chosen })); } catch {}
-            const g = { id: randomCode(), mode, doubleOut, players: chosen, throws: [], startedAt: Date.now() };
+            const g = { id: randomCode(), mode, doubleOut, players: chosen, throws: [], startedAt: Date.now(), roomId: dartsRoom()?.id || null };
             dartsStore(g); dartsBoard(g);
           } }, "Start"))),
       dartsHistoryPanel());
@@ -3318,7 +3380,7 @@ function dartsBoard(g) {
   document.body.classList.add("darts-mode");
   render(h("div", { class: "stack darts" },
     h("div", { class: "spread darts-top" }, h("strong", {}, `🎯 ${mode.label}${mode.kind === "x01" && g.doubleOut ? " · double out" : ""}`),
-      h("button", { class: "small-btn", onclick: quit }, st.winner !== null ? "Close" : "Quit")),
+      h("span", { class: "row" }, dartsBack(), h("button", { class: "small-btn", onclick: quit }, st.winner !== null ? "Close" : "Quit"))),
     board, strip, pad));
 }
 
@@ -3327,7 +3389,7 @@ function dartsResult(g, st) {
   const mode = DART_MODES[g.mode];
   const rematch = () => {
     const players = g.players.slice(1).concat(g.players[0]);  // the next player starts
-    const ng = { id: randomCode(), mode: g.mode, doubleOut: g.doubleOut, players, throws: [], startedAt: Date.now() };
+    const ng = { id: randomCode(), mode: g.mode, doubleOut: g.doubleOut, players, throws: [], startedAt: Date.now(), roomId: g.roomId || null };
     dartsStore(ng); dartsBoard(ng);
   };
   return h("div", { class: "panel stack" },
@@ -3352,7 +3414,7 @@ async function dartsSaveResult(g, st) {
   g.savedId = ref.id; dartsStore(g);
   try {
     await setDoc(ref, { mode: g.mode, doubleOut: !!g.doubleOut, players, winner: g.players[st.winner].name,
-      winnerPlayerId: g.players[st.winner].playerId || null, rounds: st.round, createdAt: serverTimestamp(), createdBy: uid(), createdByName: myName() });
+      winnerPlayerId: g.players[st.winner].playerId || null, rounds: st.round, roomId: g.roomId || null, createdAt: serverTimestamp(), createdBy: uid(), createdByName: myName() });
     if (document.querySelector(".darts")) dartsBoard(g);
   } catch (e) { delete g.savedId; dartsStore(g); fail(e); }
 }
