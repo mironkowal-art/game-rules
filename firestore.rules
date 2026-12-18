@@ -205,10 +205,11 @@ service cloud.firestore {
           && request.resource.data.get('game', '') == resource.data.get('game', '')
           && (
             houseAdmin(hid)
-            // host or joined members run a live room (players, notes, guest link, ending the game)
+            // host or joined members run a live room (players, notes, guest link, ending the game);
+            // who has joined is left alone here: people join only themselves (below)
             || (inHouse(hid) && runs(resource.data) && request.resource.data.status in ['live', 'ended']
-                && request.resource.data.participants.hasAll(resource.data.participants)
-                && request.resource.data.get('guests', []).hasAll(resource.data.get('guests', [])))
+                && request.resource.data.get('participants', []) == resource.data.get('participants', [])
+                && request.resource.data.get('guests', []) == resource.data.get('guests', []))
             // a house member joins a live room
             || (inHouse(hid) && resource.data.status == 'live' && onlyChanged(['participants', 'players'])
                 && request.resource.data.participants.hasAll(resource.data.participants)
