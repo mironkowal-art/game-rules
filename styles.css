@@ -304,3 +304,6 @@ button.big.primary { font-size: 1.1rem; }
 .order-no { min-width: 2.4rem; text-align: center; font-size: .78rem; font-weight: 700; padding: .15rem .3rem; border-radius: 999px; background: #ffffff10; color: var(--muted); }
 .order-no.first { background: var(--accent); color: #111; }
 .order-btns { gap: .2rem; }
+
+.sound-bar { position: fixed; left: 50%; bottom: max(1rem, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 50;
+  display: flex; gap: .6rem; align-items: center; background: #111827f2; border: 1px solid var(--accent); border-radius: 999px; padding: .4rem .5rem .4rem .9rem; box-shadow: 0 6px 20px #0008; font-size: .9rem; }

@@ -88,6 +88,16 @@ service cloud.firestore {
       allow write: if isAppAdmin();
     }
 
+    // a sound per game (theme tune), kept privately like the page pictures
+    match /sounds/{gid} {
+      allow read: if approved() || myRole() == 'guest';
+      allow write: if isAppAdmin();
+      match /parts/{pid} {
+        allow read: if approved() || myRole() == 'guest';
+        allow write: if isAppAdmin();
+      }
+    }
+
     // faction pictures (avatars) per game
     match /avatars/{aid} {
       allow read: if approved() || myRole() == 'guest';

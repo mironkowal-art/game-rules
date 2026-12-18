@@ -577,7 +577,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "36";
+const APP_VERSION = "37";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -850,6 +850,8 @@ function viewHouseSettings() {
   const name = h("input", { type: "text", maxlength: 60, value: hs.name, disabled: !admin });
   const members = Object.entries(hs.members || {}).sort(byText(([, m]) => m.name));
   render(h("div", { class: "stack" },
+    h("label", { class: "panel row small" }, h("input", { type: "checkbox", checked: !soundMuted(), onchange: (e) => { try { localStorage.setItem("soundsMuted", e.target.checked ? "0" : "1"); } catch {} if (!e.target.checked) stopGameSound(); } }),
+      h("span", {}, "Play game sounds on this device (e.g. a theme tune when a game room is opened)")),
     h("h1", {}, hs.name),
     hs.templateFrom ? h("p", { class: "muted small" }, `Started as a copy of ${hs.templateFrom}.`) : null,
     admin ? h("div", { class: "panel stack" },
@@ -1577,6 +1579,7 @@ async function createRoom(title, rulesetId, players = [], comps = roomDefaultIds
 }
 
 async function newRoomDialog() {
+  playGameSound("room");
   const title = h("input", { type: "text", maxlength: 120, value: `${game().short || game().name} – ${fmtDate(new Date())}` });
   const sets = setChooser();
   const meToo = h("input", { type: "checkbox", checked: true });
@@ -1929,6 +1932,7 @@ async function startGame(r) {
       const players = current();
       if (r.randomCivs && civs.length) dealCivs(players, roomComps, false);  // anyone still without a faction gets one
       roomUi.tab[r.id] = isDarts() ? "scoreboard" : "rules";
+      playGameSound("start");
       await updateDoc(hdoc("rooms", r.id), { status: "live", startedAt: serverTimestamp(), players });
       toast("Game started. Have fun!");
     } catch (e) { fail(e); }
@@ -2855,6 +2859,7 @@ async function viewAdmin() {
     game() ? avatarAdminPanel() : null,
     state.games.some((g) => g.id === "darts") ? null : h("div", { class: "panel row" }, h("span", { class: "grow" }, "🎯 Darts isn't in the game list yet."),
       h("button", { class: "primary", onclick: async (e) => { e.currentTarget.disabled = true; try { await importRules(DARTS_DATA, () => {}); toast("Darts added."); } catch (err) { fail(err); } } }, "Add Darts to the games")),
+    game() ? gameSoundPanel() : null,
     AI_ENABLED ? aiModelPanel() : null,
     await backupsPanel()));
 }
@@ -3462,6 +3467,102 @@ function dartsHistoryPanel() {
       h("td", {}, canDelete(r) ? h("button", { class: "small-btn danger", "aria-label": "Delete game", onclick: async () => {
         if (await confirmBox("Delete this darts game?", "It's removed from the history and the leaderboard.", "Delete", true)) deleteDoc(hdoc("darts", r.id)).catch(fail);
       } }, "✕") : null))))));
+}
+
+
+/* ============================================================= game sounds */
+
+// A sound per game (e.g. a theme tune), uploaded by an app admin and kept privately in Firestore
+// (sounds/{game} + parts), never in the public site. It plays when someone opens a game room for that game
+// (or when the game starts). It's cached on the phone after the first time; anyone can mute it for themselves.
+const soundUi = { audio: null, url: {}, bar: null };
+const soundMuted = () => { try { return localStorage.getItem("soundsMuted") === "1"; } catch { return false; } };
+async function loadGameSound(gid) {
+  if (soundUi.url[gid] !== undefined) return soundUi.url[gid];
+  const key = new Request(`${location.origin}${location.pathname}__sound/${gid}`);
+  let meta = null;
+  try { meta = (await getDoc(doc(db, "sounds", gid))).data() || null; } catch { meta = null; }
+  if (!meta) { soundUi.url[gid] = null; return null; }
+  try {
+    const cache = await caches.open("game-sounds");
+    let res = await cache.match(key);
+    if (!res || res.headers.get("x-version") !== String(meta.version || "")) {
+      const parts = (await getDocs(collection(db, "sounds", gid, "parts"))).docs.sort((a, b) => a.id.localeCompare(b.id)).map((d) => d.data().data).join("");
+      const bin = Uint8Array.from(atob(parts), (c) => c.charCodeAt(0));
+      res = new Response(new Blob([bin], { type: meta.mime || "audio/mpeg" }), { headers: { "x-version": String(meta.version || "") } });
+      await cache.put(key, res.clone());
+    }
+    soundUi.url[gid] = { src: URL.createObjectURL(await res.blob()), when: meta.when || "room", volume: meta.volume ?? 0.8, name: meta.name };
+  } catch (e) { console.warn("Game sound:", e); soundUi.url[gid] = null; }
+  return soundUi.url[gid];
+}
+function stopGameSound() {
+  if (soundUi.audio) { soundUi.audio.pause(); soundUi.audio = null; }
+  soundUi.bar?.remove(); soundUi.bar = null;
+}
+async function playGameSound(moment) {
+  if (soundMuted() || !state.gameId) return;
+  const snd = await loadGameSound(state.gameId);
+  if (!snd || (snd.when !== moment && snd.when !== "both")) return;
+  stopGameSound();
+  const a = new Audio(snd.src); a.volume = snd.volume;
+  soundUi.audio = a;
+  a.addEventListener("ended", stopGameSound);
+  try { await a.play(); } catch { soundUi.audio = null; return; }  // the browser didn't allow sound right now
+  soundUi.bar = h("div", { class: "sound-bar" },
+    h("span", {}, "🔊 ", snd.name || "Music"),
+    h("button", { class: "small-btn", onclick: stopGameSound }, "Stop music"),
+    h("button", { class: "link small", onclick: () => { try { localStorage.setItem("soundsMuted", "1"); } catch {} stopGameSound(); toast("Game sounds muted on this device. Turn them back on under House."); } }, "Mute for me"));
+  document.body.append(soundUi.bar);
+}
+
+function gameSoundPanel() {
+  const box = h("div", { class: "panel stack" });
+  const draw = async () => {
+    let meta = null;
+    try { meta = (await getDoc(doc(db, "sounds", state.gameId))).data() || null; } catch { meta = null; }
+    const file = h("input", { type: "file", accept: "audio/*" });
+    const when = h("select", { "aria-label": "When it plays" },
+      h("option", { value: "room" }, "When someone opens a game room"),
+      h("option", { value: "start" }, "When the game starts"),
+      h("option", { value: "both" }, "Both"));
+    when.value = meta?.when || "room";
+    box.replaceChildren(
+      h("h2", {}, `Game sound: ${game()?.name || ""}`),
+      h("p", { class: "small muted" }, "A sound or theme tune for this game (MP3 or another audio file, up to 3 MB). It's stored privately in your Firebase, like the page pictures, never on the public site. Everyone can mute it for themselves."),
+      meta ? h("p", { class: "small" }, `Now: ${meta.name} · ${(meta.size / 1048576).toFixed(1)} MB · plays ${({ room: "when a room is opened", start: "when the game starts", both: "when a room is opened and when the game starts" })[meta.when || "room"]}`) : h("p", { class: "small muted" }, "No sound for this game."),
+      h("div", { class: "row" }, h("label", { class: "small" }, "Plays: "), when,
+        meta ? h("button", { class: "small-btn", onclick: () => updateDoc(doc(db, "sounds", state.gameId), { when: when.value }).then(() => { delete soundUi.url[state.gameId]; toast("Saved."); draw(); }).catch(fail) }, "Save") : null),
+      h("div", { class: "row" }, file,
+        h("button", { class: "primary", onclick: async (e) => {
+          const f = file.files[0]; if (!f) return toast("Choose a sound file first.", true);
+          if (f.size > 3 * 1048576) return toast("That file is over 3 MB. Use a shorter or smaller one.", true);
+          e.currentTarget.disabled = true;
+          try {
+            const buf = new Uint8Array(await f.arrayBuffer());
+            let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+            const b64 = btoa(bin), PART = 700000;
+            const old = await getDocs(collection(db, "sounds", state.gameId, "parts"));
+            for (const d of old.docs) await deleteDoc(doc(db, "sounds", state.gameId, "parts", d.id));
+            for (let i = 0; i * PART < b64.length; i++) await setDoc(doc(db, "sounds", state.gameId, "parts", String(i).padStart(3, "0")), { data: b64.slice(i * PART, (i + 1) * PART) });
+            await setDoc(doc(db, "sounds", state.gameId), { name: f.name.replace(/\.[^.]+$/, "").replace(/^[0-9a-f]{8}-/, ""), mime: f.type || "audio/mpeg", size: f.size,
+              when: when.value, volume: 0.8, version: Date.now(), updatedAt: serverTimestamp(), updatedByName: myName() });
+            delete soundUi.url[state.gameId];
+            toast("Sound saved.");
+          } catch (err) { fail(err); }
+          draw();
+        } }, meta ? "Replace" : "Upload"),
+        meta ? h("button", { onclick: async () => { delete soundUi.url[state.gameId]; const snd = await loadGameSound(state.gameId); if (snd) { stopGameSound(); soundUi.audio = new Audio(snd.src); soundUi.audio.play(); } } }, "▶ Play") : null,
+        meta ? h("button", { onclick: stopGameSound }, "■ Stop") : null,
+        meta ? h("button", { class: "danger", onclick: async () => {
+          if (!(await confirmBox("Remove this game's sound?", "It stops playing for everyone.", "Remove", true))) return;
+          try { for (const d of (await getDocs(collection(db, "sounds", state.gameId, "parts"))).docs) await deleteDoc(doc(db, "sounds", state.gameId, "parts", d.id));
+            await deleteDoc(doc(db, "sounds", state.gameId)); delete soundUi.url[state.gameId]; toast("Removed."); } catch (err) { fail(err); }
+          draw();
+        } }, "Remove") : null));
+  };
+  draw();
+  return box;
 }
 
 /* ================================================================ backups */
