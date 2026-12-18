@@ -307,3 +307,7 @@ button.big.primary { font-size: 1.1rem; }
 
 .sound-bar { position: fixed; left: 50%; bottom: max(1rem, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 50;
   display: flex; gap: .6rem; align-items: center; background: #111827f2; border: 1px solid var(--accent); border-radius: 999px; padding: .4rem .5rem .4rem .9rem; box-shadow: 0 6px 20px #0008; font-size: .9rem; }
+
+.invite-bar { position: fixed; left: .6rem; right: .6rem; bottom: max(.6rem, env(safe-area-inset-bottom)); z-index: 60; max-width: 640px; margin: 0 auto;
+  background: #111827f5; border: 1px solid var(--accent); border-radius: 14px; padding: .6rem .8rem; box-shadow: 0 8px 24px #000a; }
+.invite-declined { color: #f87171; }

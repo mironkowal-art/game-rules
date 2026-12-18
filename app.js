@@ -429,13 +429,15 @@ function startGlobalListeners() {
     if (!s.metadata?.fromCache) maybeAddDarts();
   }, fail));
   state.subs.push(onSnapshot(query(collection(db, "houses"), where("memberUids", "array-contains", uid())), (s) => {
+    const hadHouse = !!house();
     state.houses = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((x) => x.name));
     const had = state.houseId;
     if (!house()) state.houseId = state.houses[0]?.id || "";
     localStorage.setItem("houseId", state.houseId);
     drawPickers();
     if (had !== state.houseId || !state.houseSubs.length) restartHouse();
-    refreshIf(["house", "houses", "sets", "rule"]);
+    if (!hadHouse && house()) route();   // a page opened before the houses had loaded
+    else refreshIf(["house", "houses", "sets", "rule"]);
   }, fail));
 }
 
@@ -445,6 +447,9 @@ function restartHouse() {
   Object.assign(state, { rulesets: [], rules: [], rooms: [], players: [], activeDecisions: [] });
   state.activeRoomId = localStorage.getItem(`activeRoom:${state.houseId}`) || "";
   if (!state.houseId) return;
+  if (!isGuest()) state.houseSubs.push(onSnapshot(query(hcol("rooms"), where("invitedUids", "array-contains", uid())), (s) => {
+    showInvites(s.docs.map((d) => ({ id: d.id, ...d.data() })).filter((r) => isLive(r)));
+  }, () => {}));
   state.houseSubs.push(onSnapshot(hcol("players"), (s) => {
     state.players = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((p) => p.name));
     refreshIf(["stats"]);
@@ -578,7 +583,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "38";
+const APP_VERSION = "40";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -892,12 +897,20 @@ function viewHouseSettings() {
       h("div", {}, h("button", { onclick: () => updateDoc(doc(db, "houses", hs.id), { name: name.value.trim() || hs.name }).then(() => toast("Renamed.")).catch(fail) }, "Save name"))) : null,
     h("div", { class: "panel stack" },
       h("h2", {}, "Player names"),
-      h("p", { class: "muted small" }, "Everyone who has played in this house, with or without an account. Renaming someone updates the win table."),
+      h("p", { class: "muted small" }, "Members with an account, plus names that were saved before one-time names stopped being kept (newer games keep a typed name only in that game and its result). Removing a name doesn't change past results. To remove someone with an account, remove them from the house in Members above."),
       state.players.length ? h("div", { class: "list" }, state.players.map((p) => {
         const inp = h("input", { type: "text", value: p.name, maxlength: 60, disabled: !admin });
         return h("div", { class: "item row" }, h("div", { class: "grow" }, inp), p.uid ? h("span", { class: "tag" }, "has account") : null,
-          admin ? h("button", { onclick: () => updateDoc(hdoc("players", p.id), { name: inp.value.trim() || p.name }).then(() => toast("Renamed.")).catch(fail) }, "Save") : null);
-      })) : h("p", { class: "muted small" }, "None yet.")),
+          admin ? h("button", { onclick: () => updateDoc(hdoc("players", p.id), { name: inp.value.trim() || p.name }).then(() => toast("Renamed.")).catch(fail) }, "Save") : null,
+          admin && !p.uid ? h("button", { class: "danger", "aria-label": `Remove ${p.name}`, onclick: async () => {
+            if (await confirmBox(`Remove “${p.name}”?`, "They're no longer offered as a player. Past results keep the name.", "Remove", true)) deleteDoc(hdoc("players", p.id)).then(() => toast("Removed.")).catch(fail);
+          } }, "🗑 Remove") : null);
+      })) : h("p", { class: "muted small" }, "None yet."),
+      admin && state.players.some((p) => !p.uid) ? h("div", {}, h("button", { class: "danger", onclick: async () => {
+        const list = state.players.filter((p) => !p.uid);
+        if (!(await confirmBox(`Remove ${list.length} name(s) without an account?`, list.map((p) => p.name).join(", ") + ". Past results keep the names.", "Remove all", true))) return;
+        try { for (const p of list) await deleteDoc(hdoc("players", p.id)); toast(`Removed ${list.length}.`); } catch (e) { fail(e); }
+      } }, "Remove all names without an account")) : null),
     h("div", { class: "panel stack" },
       h("h2", {}, "Backup"),
       h("p", { class: "small muted" }, `Download ${hs.name}'s rule sets, house rules with history, game rooms with decisions and results, and player names.`),
@@ -1624,14 +1637,15 @@ async function newRoomDialog() {
 
 async function joinRoom(r) {
   try {
+    const answer = (r.invites || {})[uid()] ? { [`invites.${uid()}.status`]: "accepted", invitedUids: arrayRemove(uid()) } : {};
     if (isPrep(r)) {
       const me = await playerFor(myName(), uid());
       const players = [...(r.players || [])];
       if (!players.some((p) => p.playerId === me.id)) players.push({ playerId: me.id, name: me.name, civ: "" });
-      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players });
+      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players, ...answer });
     } else {
       // the game is already being played: follow it, without joining the (locked) player list
-      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()) });
+      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), ...answer });
     }
     setActiveRoom(r.id);
     toast("Joined."); go(`#/rooms/${r.id}`);
@@ -1912,6 +1926,19 @@ function prepPanel(r) {
     } catch (e) { fail(e); }
   };
   name.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  // invite members of the house: they get a message in their app with Join / No thanks
+  const inRoomUid = (u) => r.hostUid === u || (r.participants || []).includes(u) || ps.some((p) => p.playerId && state.players.find((x) => x.id === p.playerId)?.uid === u);
+  const members = Object.entries(house()?.members || {}).filter(([u]) => u !== uid() && !inRoomUid(u)).sort((a, b) => (a[1].name || "").localeCompare(b[1].name || ""));
+  const invite = (u, m) => updateDoc(hdoc("rooms", r.id), { [`invites.${u}`]: { status: "pending", name: m.name || "", byName: myName(), at: Date.now() }, invitedUids: arrayUnion(u) })
+    .then(() => toast(`Invitation sent to ${m.name || "them"}.`)).catch(fail);
+  const inviteList = INVITES_ON && run && members.length ? h("div", { class: "stack-tight" },
+    h("strong", { class: "small" }, `Invite from ${house().name}`),
+    members.map(([u, m]) => {
+      const st = (r.invites || {})[u]?.status;
+      return h("div", { class: "prep-row" },
+        h("span", { class: "grow" }, m.name || "?", st ? h("span", { class: `muted small invite-${st}` }, st === "pending" ? " · invited, waiting…" : st === "declined" ? " · said no" : st === "accepted" ? " · joined" : "") : null),
+        h("button", { class: "small-btn", onclick: () => invite(u, m) }, st === "pending" ? "Remind" : st === "declined" ? "Invite again" : "Invite"));
+    })) : null;
   return h("div", { class: "stack prep" },
     run ? h("div", { class: "panel-inner stack" },
       h("h2", {}, "1 · Invite people without an account"),
@@ -1923,6 +1950,7 @@ function prepPanel(r) {
       h("div", { class: "spread" }, h("h2", {}, `${run ? "2 · " : ""}Players (${ps.filter((p) => !p.npc).length})`), h("span", { class: "muted small" }, run ? "Waiting for people to join…" : "")),
       ps.length ? h("div", { class: "stack-tight" }, ps.map(rowFor)) : h("p", { class: "muted small" }, "Nobody yet."),
       run ? [roster, h("div", { class: "row" }, h("div", { class: "grow" }, name), h("button", { onclick: add }, "Add"))] : null,
+      inviteList,
       orderTools,
       run && civs.length && ps.some((p) => !p.npc) ? h("div", { class: "stack-tight" }, h("div", { class: "row" },
         h("button", { onclick: () => { const list = current(); if (dealCivs(list, roomComps, true)) toast("Not enough factions for everyone."); save(list); } }, "🎲 Random factions for everyone"),
@@ -3481,6 +3509,42 @@ function dartsHistoryPanel() {
       } }, "✕") : null))))));
 }
 
+
+
+/* ============================================================ invitations */
+
+// A room's host can invite house members (room.invites + room.invitedUids). The invited person's app
+// shows a pop-up and a bar with Join / No thanks, whatever page or game they're on.
+// Switched on once the Firestore rules with invitations (answersOwnInvite) are published.
+const INVITES_ON = false;
+const inviteUi = { shown: new Set(), bar: null };
+function showInvites(rooms) {
+  const pending = rooms.filter((r) => (r.invites || {})[uid()]?.status === "pending");
+  inviteUi.bar?.remove(); inviteUi.bar = null;
+  if (!pending.length) return;
+  const gname = (r) => state.games.find((g) => g.id === r.game)?.name || r.game;
+  const accept = async (r) => {
+    inviteUi.bar?.remove(); inviteUi.bar = null;
+    if (r.game !== state.gameId) { selectGame(r.game, null); await new Promise((ok) => setTimeout(ok, 600)); }
+    joinRoom({ ...r, ...(state.rooms.find((x) => x.id === r.id) || {}) });
+  };
+  const decline = (r) => updateDoc(hdoc("rooms", r.id), { [`invites.${uid()}.status`]: "declined", invitedUids: arrayRemove(uid()) })
+    .then(() => toast("Said no. They can invite you again.")).catch(fail);
+  inviteUi.bar = h("div", { class: "invite-bar stack-tight" }, pending.map((r) => h("div", { class: "row" },
+    h("span", { class: "grow" }, "🎲 ", h("strong", {}, r.invites[uid()].byName || r.hostName || "Someone"), " invites you to ", h("strong", {}, r.title), ` (${gname(r)})`),
+    h("button", { class: "small-btn primary", onclick: () => accept(r) }, "Join"),
+    h("button", { class: "small-btn", onclick: () => decline(r) }, "No thanks"))));
+  document.body.append(inviteUi.bar);
+  // a pop-up the first time each invitation (or reminder) arrives
+  for (const r of pending) {
+    const key = `${r.id}:${r.invites[uid()].at}`;
+    if (inviteUi.shown.has(key)) continue;
+    inviteUi.shown.add(key);
+    dialog("You're invited", h("p", {}, h("strong", {}, r.invites[uid()].byName || r.hostName || "Someone"), " invites you to play ", h("strong", {}, r.title), ` (${gname(r)}).`),
+      [{ label: "Join", class: "primary", value: "join" }, { label: "No thanks", value: "no" }, { label: "Later", value: null }])
+      .then((v) => { if (v === "join") accept(r); else if (v === "no") decline(r); });
+  }
+}
 
 /* ============================================================= game sounds */
 
