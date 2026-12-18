@@ -24,10 +24,16 @@ if (new URLSearchParams(location.search).has("emulator")) {
 }
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) navigator.serviceWorker.register("sw.js").catch(() => {});
 
+// Double confirmation: a decision only becomes a house rule after two members confirm it
+// (or a house admin overrides). Switched on once the matching Firestore rules are published.
+const DOUBLE_CONFIRM = false;
+const WAITING = ["later", "requested", "proposed", "confirmed"];
 const STATUS = {
   game: { label: "this game only", cls: "game" },
   later: { label: "decide after the game", cls: "later" },
   requested: { label: "asked to become a house rule", cls: "later" },
+  proposed: { label: "proposed house rule", cls: "later" },
+  confirmed: { label: "house rule confirmed by 2 · waiting for an admin", cls: "later" },
   house: { label: "saved as house rule", cls: "house" },
   dismissed: { label: "dismissed", cls: "dismissed" },
 };
@@ -583,7 +589,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "46";
+const APP_VERSION = "47";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -1765,7 +1771,7 @@ function roomContent(r, decisions) {
   const live = isLive(r), prep = isPrep(r);
   const run = canRun(r);
   const host = r.hostUid === uid() || isHouseAdmin();
-  const open = decisions.filter((d) => ["later", "requested"].includes(d.status)).length;
+  const open = decisions.filter((d) => WAITING.includes(d.status)).length;
   const tabs = prep ? [["players", "Players"], ["setup", "Table setup"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`]]
     : live ? [...(isDarts() ? [["scoreboard", "🎯 Scoreboard"]] : []), ["rules", "Rules"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`], ["players", "Players"], ["setup", "Table setup"]]
     : [["players", "Players"], ["decisions", `Decisions${decisions.length ? ` (${decisions.length})` : ""}`]];
@@ -2220,8 +2226,10 @@ async function logDecisionDialog(room, refs = [], presetText = "") {
   const choices = h("div", { class: "stack-tight" },
     choice("game", "Only for this game", "Applies until the game ends.", true),
     choice("later", "Decide after the game", "Use it for now; it goes to the To decide list."),
-    isHouseAdmin() ? choice("house", "Make it a house rule now", `Permanent for ${house().name}.`)
-      : choice("requested", "Ask an admin to make it a house rule", "Applies tonight; a house admin decides later."));
+    DOUBLE_CONFIRM && !isGuest() ? choice("proposed", "Propose as a house rule", "Applies tonight. A second player confirms it, then a house admin adds it.") : null,
+    DOUBLE_CONFIRM && isHouseAdmin() ? choice("house", "Make it a house rule now (admin, skip the second confirmation)", `Permanent for ${house().name}.`) : null,
+    !DOUBLE_CONFIRM ? (isHouseAdmin() ? choice("house", "Make it a house rule now", `Permanent for ${house().name}.`)
+      : choice("requested", "Ask an admin to make it a house rule", "Applies tonight; a house admin decides later.")) : null);
   const titleWrap = h("label", { hidden: true }, "House rule title", houseTitle);
   choices.addEventListener("change", () => { titleWrap.hidden = choices.querySelector("input:checked")?.value !== "house"; });
   const done = await dialog("Log a decision", h("div", { class: "stack" },
@@ -2237,6 +2245,7 @@ async function logDecisionDialog(room, refs = [], presetText = "") {
         const rr = state.rooms.find((x) => x.id === roomId);
         const parsed = parseRefs(refsIn.value);
         let houseRuleId = null;
+        if (status === "house" && DOUBLE_CONFIRM && !(await confirmBox("Skip the second confirmation?", "Normally a second player confirms before a decision becomes a house rule. As a house admin you can add it right away.", "Add it now"))) return false;
         if (status === "house") {
           const target = await chooseChangeTarget(rr?.rulesetId || selectedSet());
           if (!target) return false;
@@ -2249,6 +2258,7 @@ async function logDecisionDialog(room, refs = [], presetText = "") {
         await addDoc(hcol("rooms", roomId, "decisions"), {
           text: text.value.trim().slice(0, 4000), refs: parsed, raisedBy: raised.value || "", status,
           ...(houseRuleId ? { houseRuleId } : {}),
+          ...(status === "proposed" ? { confirms: { [uid()]: myDisplayName() } } : {}),
           createdBy: uid(), createdByName: myDisplayName(), createdAt: serverTimestamp(),
         });
         if (state.activeRoomId !== roomId) setActiveRoom(roomId);
@@ -2262,8 +2272,13 @@ async function logDecisionDialog(room, refs = [], presetText = "") {
 function decisionCard(r, d) {
   const dref = hdoc("rooms", r.id, "decisions", d.id);
   const linked = d.houseRuleId ? state.rules.find((x) => x.id === d.houseRuleId) : null;
-  const open = ["later", "requested", "game"].includes(d.status);
+  const open = ["later", "requested", "game", "proposed", "confirmed"].includes(d.status);
   const admin = isHouseAdmin();
+  const confirms = d.confirms || {};
+  const nConf = Object.keys(confirms).length;
+  const confirm = () => updateDoc(dref, { [`confirms.${uid()}`]: myDisplayName(), ...(nConf + 1 >= 2 ? { status: "confirmed" } : {}) })
+    .then(() => toast(nConf + 1 >= 2 ? "Confirmed by 2. A house admin can now add it as a house rule." : "Confirmed.")).catch(fail);
+  const override = async (fn) => { if (d.status !== "proposed" || await confirmBox("Skip the second confirmation?", `Only ${Object.values(confirms).join(", ") || "one person"} confirmed this. As a house admin you can add it anyway.`, "Add it anyway")) fn(); };
   const setStatus = (s) => updateDoc(dref, { status: s }).then(() => { if (parseRoute().name === "decide") route(); }).catch(fail);
   return h("div", { class: "decision stack" },
     h("div", { class: "spread" },
@@ -2271,13 +2286,15 @@ function decisionCard(r, d) {
       h("span", { class: "muted small" }, `${d.raisedBy ? `raised by ${d.raisedBy} · ` : ""}logged by ${d.createdByName || "?"} · ${fmtTime(d.createdAt)}`)),
     h("div", { class: "pre" }, d.text),
     refLinks(d.refs),
+    d.status === "proposed" || d.status === "confirmed" ? h("div", { class: "small" }, `Confirmed by ${Object.values(confirms).join(", ") || "nobody yet"} (${Math.min(nConf, 2)} of 2)`) : null,
     linked ? h("div", { class: "small" }, "House rule: ", h("a", { href: `#/rule/${linked.id}` }, linked.title), ` (${rulesetName(linked.rulesetId)})`) : null,
     h("div", { class: "row" },
-      admin && open ? h("button", { class: "house", onclick: () => decisionToHouseRule(r, d) }, "Make house rule") : null,
-      admin && open && state.rules.length ? h("button", { onclick: () => mergeDecision(r, d) }, "Add to a house rule") : null,
-      admin && ["later", "requested"].includes(d.status) ? h("button", { onclick: () => setStatus("game") }, "Keep for that game only") : null,
-      admin && ["later", "requested"].includes(d.status) ? h("button", { onclick: () => setStatus("dismissed") }, "Dismiss") : null,
-      !admin && !isGuest() && canRun(r) && d.status === "game" ? h("button", { onclick: () => setStatus("requested") }, "Ask to make it a house rule") : null,
+      d.status === "proposed" && !isGuest() && !confirms[uid()] && house()?.members?.[uid()] ? h("button", { class: "primary", onclick: confirm }, "✓ Confirm") : null,
+      admin && open ? h("button", { class: "house", onclick: () => override(() => decisionToHouseRule(r, d)) }, d.status === "proposed" ? "Make house rule (override)" : "Make house rule") : null,
+      admin && open && state.rules.length ? h("button", { onclick: () => override(() => mergeDecision(r, d)) }, "Add to a house rule") : null,
+      admin && WAITING.includes(d.status) ? h("button", { onclick: () => setStatus("game") }, "Keep for that game only") : null,
+      admin && WAITING.includes(d.status) ? h("button", { onclick: () => setStatus("dismissed") }, "Dismiss") : null,
+      !admin && !isGuest() && canRun(r) && d.status === "game" ? h("button", { onclick: () => (DOUBLE_CONFIRM ? updateDoc(dref, { status: "proposed", [`confirms.${uid()}`]: myDisplayName() }).catch(fail) : setStatus("requested")) }, DOUBLE_CONFIRM ? "Propose as a house rule" : "Ask to make it a house rule") : null,
       !admin && !isGuest() && canRun(r) && d.status === "game" ? h("button", { onclick: () => setStatus("later") }, "Decide after the game") : null,
       admin && d.status === "dismissed" ? h("button", { onclick: () => setStatus("later") }, "Reopen") : null,
       (admin || (canRun(r) && d.status !== "house" && (!isGuest() || d.createdBy === uid()))) ? h("button", { class: "danger", onclick: async () => {
@@ -2330,7 +2347,7 @@ async function viewDecide() {
   try { (await getDocs(hcol("votes"))).docs.forEach((d) => { votes[d.id] = d.data(); }); } catch { /* rules not published yet */ }
   if (parseRoute().name !== "decide") return;
   all.sort((a, b) => (toDate(b.d.createdAt)?.getTime() || 0) - (toDate(a.d.createdAt)?.getTime() || 0));
-  const waiting = all.filter(({ d }) => ["later", "requested"].includes(d.status));
+  const waiting = all.filter(({ d }) => WAITING.includes(d.status));
   const questions = openQuestions();
   const undecidedQ = questions.filter((q) => !votes[voteId(q)]?.decided);
   if (!decideUi.tab) decideUi.tab = undecidedQ.length ? "vote" : waiting.length ? "waiting" : "log";

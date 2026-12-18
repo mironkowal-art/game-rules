@@ -289,12 +289,28 @@ service cloud.firestore {
             || ((inHouse(hid) || guestOf(hid)) && runs(room())
                 && request.resource.data.createdBy == request.auth.uid
                 && request.resource.data.status in ['game', 'later', 'requested']
+                && shortText(request.resource.data.text, 4000))
+            // a member proposes a house rule; they are its first confirmation
+            || (inHouse(hid) && runs(room())
+                && request.resource.data.createdBy == request.auth.uid
+                && request.resource.data.status == 'proposed'
+                && request.resource.data.confirms.keys().hasOnly([request.auth.uid])
                 && shortText(request.resource.data.text, 4000));
           allow update: if houseAdmin(hid)
             || (inHouse(hid) && runs(room())
                 && resource.data.status in ['game', 'later', 'requested']
                 && request.resource.data.status in ['game', 'later', 'requested']
-                && onlyChanged(['text', 'refs', 'status', 'raisedBy']));
+                && onlyChanged(['text', 'refs', 'status', 'raisedBy']))
+            // a member turns their game decision into a proposal (counting as the first confirmation)
+            || (inHouse(hid) && runs(room()) && resource.data.status == 'game'
+                && request.resource.data.status == 'proposed' && onlyChanged(['status', 'confirms'])
+                && request.resource.data.confirms.keys().hasOnly([request.auth.uid]))
+            // another member confirms a proposal (even after the game); with 2 confirmations it's "confirmed"
+            || (inHouse(hid) && resource.data.status == 'proposed' && onlyChanged(['confirms', 'status'])
+                && request.resource.data.confirms.diff(resource.data.get('confirms', {})).affectedKeys().hasOnly([request.auth.uid])
+                && request.resource.data.confirms.size() == resource.data.get('confirms', {}).size() + 1
+                && (request.resource.data.status == 'proposed'
+                    || (request.resource.data.status == 'confirmed' && request.resource.data.confirms.size() >= 2)));
           allow delete: if houseAdmin(hid)
             || (inHouse(hid) && runs(room()) && resource.data.status != 'house')
             || (guestOf(hid) && resource.data.createdBy == request.auth.uid && resource.data.status != 'house' && runs(room()));

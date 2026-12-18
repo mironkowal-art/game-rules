@@ -1,7 +1,7 @@
 // Lets the app install on phones and open without a connection.
 // App files: network first (so updates arrive), cached copy when offline.
 // Firebase SDK files from gstatic: cached after the first load.
-const CACHE = "game-rules-v46";
+const CACHE = "game-rules-v47";
 const SHELL = ["./", "index.html", "app.js", "darts-engine.js", "darts-rules.js", "game-format.js", "fb.js", "ai.js", "config.js", "styles.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png"];
 
 // Keep in step with the version in fb.js and ai.js.
