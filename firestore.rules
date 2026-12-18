@@ -245,11 +245,18 @@ service cloud.firestore {
             // a house member joins: while preparing they add themselves to the players; once live they only follow
             || (inHouse(hid) && open(resource.data) && onlyChanged(['participants', 'players', 'invites', 'invitedUids'])
                 && answersOwnInvite()
+                // with "host approves who joins", only invited (or let-in) members may join while preparing
+                && (!resource.data.get('joinApproval', false) || resource.data.status != 'prep'
+                    || request.auth.uid in resource.data.get('invites', {}))
                 && (resource.data.status == 'prep'
                     ? (request.resource.data.players.hasAll(resource.data.players) && request.resource.data.players.size() <= resource.data.players.size() + 1)
                     : request.resource.data.players == resource.data.players)
                 && request.resource.data.participants.hasAll(resource.data.participants)
                 && request.resource.data.participants.removeAll(resource.data.participants).hasOnly([request.auth.uid]))
+            // a house member asks to join (only their own request)
+            || (inHouse(hid) && open(resource.data) && onlyChanged(['joinRequests'])
+                && request.resource.data.joinRequests.diff(resource.data.get('joinRequests', {})).affectedKeys().hasOnly([request.auth.uid])
+                && request.resource.data.joinRequests[request.auth.uid].status == 'pending')
             // an invited house member says no (only their own invitation)
             || (inHouse(hid) && onlyChanged(['invites', 'invitedUids']) && answersOwnInvite()
                 && request.resource.data.invites[request.auth.uid].status == 'declined')

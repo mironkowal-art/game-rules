@@ -583,7 +583,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "42";
+const APP_VERSION = "43";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -1499,7 +1499,7 @@ function viewRoomList() {
       h("div", { class: "muted small" }, isLive(r) ? `${isPrep(r) ? "Preparing" : "Playing"} · host ${r.hostName || "?"} · ${isPrep(r) ? "opened" : "started"} ${fmtTime(r.startedAt)} · rules: ${rulesetName(r.rulesetId)}`
         : `${fmtDate(r.date)}${winnersText(r) === "draw" ? " · draw" : winnersText(r) ? ` · won by ${winnersText(r)}` : ""}`),
       (r.players || []).length ? h("div", { class: "small" }, (r.players || []).map((p) => (p.civ ? `${playerLabel(p)} (${p.civ})` : playerLabel(p))).join(", ")) : null),
-    isLive(r) ? (inRoom(r) ? h("a", { class: "btn", href: `#/rooms/${r.id}` }, "Open") : h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join")) : null);
+    isLive(r) ? (inRoom(r) ? h("a", { class: "btn", href: `#/rooms/${r.id}` }, "Open") : needsApproval(r) ? h("a", { class: "btn", href: `#/rooms/${r.id}` }, "Ask to join") : h("button", { class: "primary", onclick: () => joinRoom(r) }, "Join")) : null);
   render(h("div", { class: "stack" },
     h("div", { class: "spread" }, h("h1", {}, `Game rooms: ${house().name}`), h("button", { class: "primary", onclick: () => newRoomDialog() }, "Open a game room")),
     h("p", { class: "muted" }, `${game().name}. One phone can run the whole table: the host adds players by name and nobody else has to log in. Members of ${house().name} can also join from their own phone.`),
@@ -1606,6 +1606,7 @@ async function newRoomDialog() {
   const sets = setChooser();
   const meToo = h("input", { type: "checkbox", checked: true });
   const randomCivs = h("input", { type: "checkbox", checked: localStorage.getItem("randomCivs") === "1" });
+  const approval = h("input", { type: "checkbox" });
   const owned = houseOwnedIds();
   const comps = components().length ? componentChecklist(roomDefaultIds(), { only: owned }) : null;
   const remember = h("input", { type: "checkbox" });
@@ -1618,6 +1619,7 @@ async function newRoomDialog() {
       h("label", { class: "row small" }, remember, h("span", {}, isHouseAdmin() ? "Use this choice as the default for new rooms in this house" : "Use this choice as my default on this phone"))) : null,
     h("label", { class: "row" }, meToo, h("span", {}, "I'm playing too (add me as a player)")),
     (game()?.civs?.length || components().length) ? h("label", { class: "row" }, randomCivs, h("span", {}, "Deal factions at random when the game starts (from the add-ons ticked above)")) : null,
+    h("label", { class: "row" }, approval, h("span", {}, "Host approves who joins (members ask to join, you let them in)")),
     h("p", { class: "muted small" }, "You can add the other players inside the room.")), [
     { label: "Open room", class: "primary", run: async () => {
       try {
@@ -1626,7 +1628,7 @@ async function newRoomDialog() {
         const chosen = comps ? comps.value() : houseOwnedIds();
         if (comps && remember.checked) await saveRoomDefault(chosen);
         try { localStorage.setItem("randomCivs", randomCivs.checked ? "1" : "0"); } catch {}
-        const rid = await createRoom(title.value.trim() || game().name, sets.value, players, chosen, { randomCivs: randomCivs.checked });
+        const rid = await createRoom(title.value.trim() || game().name, sets.value, players, chosen, { randomCivs: randomCivs.checked, joinApproval: approval.checked });
         if (rid) playGameSound("room", rid);   // the game's theme, until this room is cancelled or finished
         return rid;
       } catch (e) { fail(e); return false; }
@@ -1801,7 +1803,11 @@ function roomContent(r, decisions) {
       h("div", { class: "small" }, "Rules: ", isGuest() ? rulesetName(r.rulesetId) : h("a", { href: `#/sets/${r.rulesetId || defaultSetId()}` }, rulesetName(r.rulesetId)),
         altComp() ? h("span", { class: "muted" }, ` (built on ${sourceName(rulesetBase(r.rulesetId || defaultSetId()))})`) : null),
       Array.isArray(r.components) && components().length ? h("div", { class: "small" }, "Add-ons: ", componentNames(r.components).join(", ") || "base game only") : null,
-      live && !inRoom(r) && !isGuest() ? h("div", {}, h("button", { class: "primary", onclick: () => joinRoom(r) }, prep ? "Join this game" : "Follow this game")) : null,
+      live && !inRoom(r) && !isGuest() ? h("div", {}, needsApproval(r)
+        ? ((r.joinRequests || {})[uid()]?.status === "pending" ? h("span", { class: "tag later" }, "Asked to join · waiting for the host")
+          : (r.joinRequests || {})[uid()]?.status === "declined" ? h("span", { class: "muted small" }, "The host said no this time.")
+          : h("button", { class: "primary", onclick: () => askToJoin(r) }, "Ask to join"))
+        : h("button", { class: "primary", onclick: () => joinRoom(r) }, prep ? "Join this game" : "Follow this game")) : null,
       prep && host && run && !isGuest() ? h("div", { class: "row" }, h("button", { class: "primary big", onclick: () => startGame(r) }, "▶ Start game"),
         isHouseAdmin() ? h("button", { class: "danger", onclick: () => deleteRoom(r) }, "Cancel this room") : null) : null,
       prep && !host && run ? h("p", { class: "muted small" }, `${r.hostName || "The host"} starts the game when everyone's in.`) : null,
@@ -1934,6 +1940,17 @@ function prepPanel(r) {
   const members = Object.entries(house()?.members || {}).filter(([u]) => u !== uid() && !inRoomUid(u)).sort((a, b) => (a[1].name || "").localeCompare(b[1].name || ""));
   const invite = (u, m) => updateDoc(hdoc("rooms", r.id), { [`invites.${u}`]: { status: "pending", name: m.name || "", byName: myName(), at: Date.now() }, invitedUids: arrayUnion(u) })
     .then(() => toast(`Invitation sent to ${m.name || "them"}.`)).catch(fail);
+  const requests = Object.entries(r.joinRequests || {}).filter(([u, q]) => q.status === "pending" && !inRoomUid(u));
+  const letIn = (u, q) => updateDoc(hdoc("rooms", r.id), { [`joinRequests.${u}.status`]: "approved", [`invites.${u}`]: { status: "pending", name: q.name || "", byName: myName(), at: Date.now(), approved: true }, invitedUids: arrayUnion(u) })
+    .then(() => toast(`${q.name || "They"} can come in.`)).catch(fail);
+  const requestList = run && requests.length ? h("div", { class: "stack-tight request-list" },
+    h("strong", { class: "small" }, "Asking to join"),
+    requests.map(([u, q]) => h("div", { class: "prep-row" }, h("span", { class: "grow" }, q.name || "?"),
+      h("button", { class: "small-btn primary", onclick: () => letIn(u, q) }, "Let in"),
+      h("button", { class: "small-btn", onclick: () => updateDoc(hdoc("rooms", r.id), { [`joinRequests.${u}.status`]: "declined" }).catch(fail) }, "No")))) : null;
+  const approvalToggle = run && (r.hostUid === uid() || isHouseAdmin()) ? h("label", { class: "row small" },
+    h("input", { type: "checkbox", checked: !!r.joinApproval, onchange: (e) => updateDoc(hdoc("rooms", r.id), { joinApproval: e.target.checked }).catch(fail) }),
+    h("span", {}, "Host approves who joins (otherwise members of the house can join straight away)")) : null;
   const inviteList = INVITES_ON && run && members.length ? h("div", { class: "stack-tight" },
     h("strong", { class: "small" }, `Invite from ${house().name}`),
     members.map(([u, m]) => {
@@ -1953,7 +1970,9 @@ function prepPanel(r) {
       h("div", { class: "spread" }, h("h2", {}, `${run ? "2 · " : ""}Players (${ps.filter((p) => !p.npc).length})`), h("span", { class: "muted small" }, run ? "Waiting for people to join…" : "")),
       ps.length ? h("div", { class: "stack-tight" }, ps.map(rowFor)) : h("p", { class: "muted small" }, "Nobody yet."),
       run ? [roster, h("div", { class: "row" }, h("div", { class: "grow" }, name), h("button", { onclick: add }, "Add"))] : null,
+      requestList,
       inviteList,
+      approvalToggle,
       INVITES_ON && run && !members.length ? h("p", { class: "muted small" }, `Nobody else from ${house().name} to invite yet. Members join the house with the house invite link (`,
         h("a", { href: "#/house" }, "House page"), "); after that they show up here with an Invite button.") : null,
       orderTools,
@@ -3520,10 +3539,24 @@ function dartsHistoryPanel() {
 
 // A room's host can invite house members (room.invites + room.invitedUids). The invited person's app
 // shows a pop-up and a bar with Join / No thanks, whatever page or game they're on.
+// "Host approves who joins": members without an invitation ask; the host's "Let in" sends them an invitation,
+// which their app accepts by itself because they asked.
+const needsApproval = (r) => !!r.joinApproval && isPrep(r) && !(r.invites || {})[uid()];
+function askToJoin(r) {
+  return updateDoc(hdoc("rooms", r.id), { [`joinRequests.${uid()}`]: { status: "pending", name: myName(), at: Date.now() } })
+    .then(() => toast("Asked. You'll be let in when the host says yes.")).catch(fail);
+}
+
 // Switched on once the Firestore rules with invitations (answersOwnInvite) are published.
 const INVITES_ON = true;
 const inviteUi = { shown: new Set(), bar: null };
 function showInvites(rooms) {
+  // asked to join and the host let me in: join straight away
+  for (const r of rooms) if ((r.invites || {})[uid()]?.status === "pending" && (r.invites[uid()].approved || (r.joinRequests || {})[uid()]?.status === "approved") && !inviteUi.shown.has(`auto:${r.id}`)) {
+    inviteUi.shown.add(`auto:${r.id}`);
+    (async () => { if (r.game !== state.gameId) { selectGame(r.game, null); await new Promise((ok) => setTimeout(ok, 600)); } toast("You're in!"); joinRoom({ ...r, ...(state.rooms.find((x) => x.id === r.id) || {}) }); })();
+    return;
+  }
   const pending = rooms.filter((r) => (r.invites || {})[uid()]?.status === "pending");
   inviteUi.bar?.remove(); inviteUi.bar = null;
   if (!pending.length) return;
