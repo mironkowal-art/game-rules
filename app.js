@@ -577,13 +577,13 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "33";
+const APP_VERSION = "34";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
   if (roomsLink?.firstChild) roomsLink.firstChild.textContent = isDarts() ? "Scoreboard " : "Game rooms ";
   const dartsLink = document.querySelector('#nav a[data-route="darts"]');
-  if (dartsLink) dartsLink.hidden = isDarts();
+  if (dartsLink) dartsLink.hidden = state.games.some((g) => g.id === "darts");   // Darts is picked in the game list then
   const v = $("app-version"); if (v) v.textContent = `v${APP_VERSION}`;
   document.querySelectorAll("[data-ai]").forEach((el) => (el.hidden = !AI_ENABLED));
   document.querySelectorAll("[data-app-admin]").forEach((el) => (el.hidden = !isAppAdmin()));
