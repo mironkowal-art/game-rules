@@ -589,7 +589,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "47";
+const APP_VERSION = "48";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -876,6 +876,7 @@ function viewHouseSettings() {
         if (!(await confirmBox("Make a new invite link?", "The old link stops working. People already in the house stay in it.", "New link"))) return;
         updateDoc(doc(db, "houses", hs.id), { inviteCode: randomCode() }).then(() => toast("New link made.")).catch(fail);
       } }, "Make a new link (stops the old one)")) : null,
+    admin ? addAccountsPanel(hs) : null,
     h("div", { class: "panel stack" },
       h("h2", {}, "Members"),
       h("table", {}, h("tbody", {}, members.map(([id, m]) => {
@@ -952,6 +953,39 @@ async function deleteHouse(hs) {
     state.houseId = ""; localStorage.removeItem("houseId");
     toast("House deleted."); go("#/houses");
   } catch (e) { fail(e); }
+}
+
+// House admins add people who already have an account (e.g. they signed up without the invite link
+// and have no house yet). Same change as joining by link, so no extra Firestore rules are needed.
+function addAccountsPanel(hs) {
+  const box = h("div", { class: "stack-tight" }, h("p", { class: "muted small" }, "Loading accounts…"));
+  const search = h("input", { type: "search", placeholder: "Search by name or email", "aria-label": "Search accounts", oninput: () => draw() });
+  let users = [];
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    const list = users.filter((u) => !hs.members?.[u.id] && u.role !== "blocked" && (u.role !== "pending" || isAppAdmin()) && !u.guest
+      && (!q || `${u.name || ""} ${u.email || ""}`.toLowerCase().includes(q)));
+    box.replaceChildren(list.length ? h("div", { class: "list" }, list.map((u) => h("div", { class: "item row" },
+      h("div", { class: "grow" }, h("strong", {}, u.name || "?"), h("div", { class: "small muted" }, u.email || ""),
+        u.role === "pending" ? h("span", { class: "tag" }, "waiting for approval") : null),
+      h("button", { class: "primary", onclick: async (e) => {
+        e.target.disabled = true;
+        try {
+          if (u.role === "pending") await updateDoc(doc(db, "users", u.id), { role: "member" });
+          await updateDoc(doc(db, "houses", hs.id), { [`members.${u.id}`]: { role: "member", name: u.name || u.email || "Player" }, memberUids: arrayUnion(u.id) });
+          toast(`${u.name || "They"} joined ${hs.name}. It shows up in their app straight away.`);
+          hs.members = { ...(hs.members || {}), [u.id]: { role: "member", name: u.name } }; draw();
+        } catch (err) { e.target.disabled = false; fail(err); }
+      } }, u.role === "pending" ? "Approve and add" : "Add to house"))))
+      : h("p", { class: "muted small" }, q ? "Nobody matches." : "Everyone with an account is already in this house."));
+  };
+  getDocs(collection(db, "users")).then((snap) => { users = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((u) => u.email).sort((a, b) => (a.name || "").localeCompare(b.name || "")); draw(); })
+    .catch((e) => { box.replaceChildren(h("p", { class: "muted small" }, "Couldn't load the list of accounts.")); console.error(e); });
+  return h("div", { class: "panel stack" },
+    h("h2", {}, "Add people who already have an account"),
+    h("p", { class: "small" }, "For people who signed up without the invite link. Adding them puts them straight into the house."
+      + (isAppAdmin() ? " Accounts waiting for approval are approved at the same time." : "")),
+    search, box);
 }
 
 async function viewJoin(hid, code) {
