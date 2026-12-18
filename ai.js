@@ -8,8 +8,14 @@ function friendly(e, modelName) {
   const m = String(e?.message || e);
   if (/not.?found|404|is not supported|unsupported model|deprecat|retired|no longer (available|supported)|unknown model|invalid model/i.test(m))
     return new Error(`The AI model "${modelName}" isn't available any more (Google retires models now and then). An app admin can pick a newer one in Admin → AI model.`);
-  if (/429|quota|rate.?limit|resource.?exhausted/i.test(m))
-    return new Error("The AI's free daily limit is used up. It works again tomorrow (or in a few minutes, if many questions were asked at once).");
+  if (/429|quota|rate.?limit|resource.?exhausted/i.test(m)) {
+    const daily = /per.?day|PerDay|daily/i.test(m) && !/per.?minute|PerMinute/i.test(m);
+    const err = new Error(daily
+      ? "The AI's free daily limit is used up. It works again tomorrow."
+      : "The AI got too many questions at once (the free plan's per-minute limit). Wait about a minute and ask again.");
+    err.quota = daily ? "day" : "minute";
+    return err;
+  }
   return e instanceof Error ? e : new Error(m);
 }
 export async function loadAI(fbApp, modelName, appCheckKey = "") {

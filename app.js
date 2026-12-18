@@ -583,7 +583,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "43";
+const APP_VERSION = "44";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -2480,14 +2480,26 @@ async function answerQuestion(question, source = coreSource()) {
   const pool = pagesOfSource(source);
   const fullSize = pool.reduce((n, p) => n + (p.text || "").length, 0);
   let res = null;
-  if (fullSize < 650000) {
+  const busy = (e) => e?.quota === "minute" || /too large|token/i.test(String(e?.message || e));
+  // right after the per-minute limit, skip the whole-rulebook request for 2 minutes and go straight to the pages that matter
+  if (fullSize < 650000 && Date.now() - (window.__aiBusyAt || 0) > 120000) {
     try { res = await answerFrom(model, question, pool, true, source); }
     catch (e) {
-      if (!/quota|429|exhausted|too large|token/i.test(String(e?.message || e))) throw e;
-      console.warn("Full rulebook too big right now, using selected pages", e);
+      if (!busy(e)) throw e;
+      window.__aiBusyAt = Date.now();
+      console.warn("Whole rulebook too much for the AI right now, using the pages that matter", e);
     }
   }
-  if (!res) res = await answerSelected(model, question, source);
+  if (!res) {
+    try { res = await answerSelected(model, question, source); }
+    catch (e) {
+      if (e?.quota !== "minute") throw e;
+      // the per-minute limit: wait and try once more by ourselves
+      toast("Waiting for the AI (too many questions in the last minute)…");
+      await new Promise((ok) => setTimeout(ok, 30000));
+      res = await answerSelected(model, question, source);
+    }
+  }
   res.source = source;
   return res;
 }
