@@ -2543,12 +2543,13 @@ function avatarAdminPanel() {
   if (!names.length) return null;
   return h("div", { class: "panel stack" },
     h("h2", {}, `${game().name}: faction pictures`),
-    h("p", { class: "small muted" }, "Each faction gets a coloured badge automatically. Upload your own picture to replace it (it's cut to a square and shrunk; everyone in the app sees it)."),
+    h("p", { class: "small muted" }, "Each faction gets a coloured badge automatically. Upload your own picture to replace it: you can move and zoom it before saving. Everyone in the app sees it."),
     h("div", { class: "avatar-grid" }, names.map((n) => {
       const input = h("input", { type: "file", accept: "image/*", hidden: true, onchange: async () => {
-        const f = input.files[0]; if (!f) return;
+        const f = input.files[0]; input.value = ""; if (!f) return;
         try {
-          const data = await squareImage(f, 256);
+          const data = await cropImage(f, 256, n);
+          if (!data) return;
           await setDoc(doc(db, "avatars", `${state.gameId}__${n.toLowerCase().replace(/[^a-z0-9ąćęłńóśźż]+/g, "-")}`), { game: state.gameId, name: n, data });
           avatarCache.gid = null; await loadAvatars(); toast("Picture saved."); route();
         } catch (e) { fail(e); }
@@ -2561,6 +2562,66 @@ function avatarAdminPanel() {
           } }, "Remove") : null), input);
     })));
 }
+// Crop window: drag the picture to move it, slider / mouse wheel / pinch to zoom. The circle shows what the badge
+// will look like; zooming out below "fill" keeps the whole picture (the corners stay see-through).
+async function cropImage(file, size, title = "") {
+  const url = URL.createObjectURL(file);
+  let img;
+  try { img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error("That file isn't a picture I can open.")); i.src = url; }); }
+  finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  const V = 280, W = img.naturalWidth, H = img.naturalHeight;
+  const cover = V / Math.min(W, H), contain = V / Math.max(W, H);
+  const minS = Math.min(contain, cover), maxS = cover * 6;
+  let s = cover, cx = W / 2, cy = H / 2;
+  const view = h("canvas", { width: V, height: V, class: "crop-canvas" });
+  const prevBig = h("canvas", { width: 56, height: 56, class: "crop-prev" });
+  const prevSmall = h("canvas", { width: 28, height: 28, class: "crop-prev" });
+  const toSlider = (v) => Math.round((1000 * Math.log(v / minS)) / Math.log(maxS / minS));
+  const fromSlider = (x) => minS * Math.pow(maxS / minS, x / 1000);
+  const zoom = h("input", { type: "range", min: 0, max: 1000, value: toSlider(s), "aria-label": "Zoom", oninput: () => { s = fromSlider(+zoom.value); clamp(); draw(); } });
+  const clamp = () => { cx = Math.max(0, Math.min(W, cx)); cy = Math.max(0, Math.min(H, cy)); s = Math.max(minS, Math.min(maxS, s)); };
+  const paint = (cv, k) => {
+    const c = cv.getContext("2d"); c.clearRect(0, 0, cv.width, cv.height);
+    c.imageSmoothingQuality = "high";
+    c.drawImage(img, (V / 2 - cx * s) * k, (V / 2 - cy * s) * k, W * s * k, H * s * k);
+  };
+  const draw = () => { paint(view, 1); paint(prevBig, 56 / V); paint(prevSmall, 28 / V); zoom.value = toSlider(s); };
+  // dragging and pinching
+  const pts = new Map(); let last = null, pinch = null;
+  view.addEventListener("pointerdown", (e) => { view.setPointerCapture(e.pointerId); pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); last = { x: e.clientX, y: e.clientY }; pinch = null; });
+  view.addEventListener("pointermove", (e) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const scale = view.getBoundingClientRect().width / V || 1;
+    if (pts.size >= 2) {
+      const [a, b] = [...pts.values()]; const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinch) { s *= d / pinch; clamp(); draw(); }
+      pinch = d; return;
+    }
+    if (last) { cx -= (e.clientX - last.x) / scale / s; cy -= (e.clientY - last.y) / scale / s; clamp(); draw(); }
+    last = { x: e.clientX, y: e.clientY };
+  });
+  const up = (e) => { pts.delete(e.pointerId); pinch = null; last = pts.size ? [...pts.values()][0] : null; };
+  view.addEventListener("pointerup", up); view.addEventListener("pointercancel", up);
+  view.addEventListener("wheel", (e) => { e.preventDefault(); s *= Math.exp(-e.deltaY / 500); clamp(); draw(); }, { passive: false });
+  const preset = (label, fn) => h("button", { type: "button", class: "small-btn", onclick: () => { fn(); clamp(); draw(); } }, label);
+  const body = h("div", { class: "stack" },
+    h("div", { class: "crop-wrap" }, view, h("div", { class: "crop-ring" })),
+    h("div", { class: "row" }, h("span", { class: "small muted" }, "−"), h("div", { class: "grow" }, zoom), h("span", { class: "small muted" }, "+")),
+    h("div", { class: "row" },
+      preset("Fill", () => { s = cover; cx = W / 2; cy = H / 2; }),
+      preset("Whole picture", () => { s = contain; cx = W / 2; cy = H / 2; }),
+      h("span", { class: "grow" }),
+      h("span", { class: "small muted" }, "Preview"), h("span", { class: "crop-prev-wrap" }, prevBig), h("span", { class: "crop-prev-wrap" }, prevSmall)),
+    h("p", { class: "small muted" }, "Drag to move. Zoom with the slider, the mouse wheel or two fingers."));
+  draw();
+  const ok = await dialog(title ? `Picture for ${title}` : "Crop picture", body, [{ label: "Cancel" }, { label: "Save", class: "primary", value: true }]);
+  if (!ok) return null;
+  const out = h("canvas", { width: size, height: size });
+  paint(out, size / V);
+  return out.toDataURL("image/webp", 0.85);
+}
+
 async function squareImage(file, size) {
   const url = URL.createObjectURL(file);
   try {
