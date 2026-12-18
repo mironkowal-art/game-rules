@@ -550,10 +550,13 @@ function drawPickers() {
   if (state.games.length) {
     const gs = h("select", { "aria-label": "Game", onchange: () => {
       if (gs.value === "__add") { gs.value = state.gameId; go("#/addgame"); return; }
+      if (gs.value === "__darts") { go("#/darts"); return; }
+      if (parseRoute().name === "darts") { if (gs.value !== state.gameId) selectGame(gs.value); else go("#/rules"); return; }
       selectGame(gs.value);
     } }, state.games.map((g) => h("option", { value: g.id }, g.name)),
+      h("option", { value: "__darts" }, "🎯 Darts"),
       isAppAdmin() ? [h("option", { disabled: true }, "──────────"), h("option", { value: "__add" }, "＋ Add a game…")] : null);
-    gs.value = state.gameId;
+    gs.value = parseRoute().name === "darts" ? "__darts" : state.gameId;
     box.append(gs);
   }
 }
@@ -562,8 +565,10 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
+const APP_VERSION = "30";
 function drawNav() {
   $("nav").hidden = !approved();
+  const v = $("app-version"); if (v) v.textContent = `v${APP_VERSION}`;
   document.querySelectorAll("[data-ai]").forEach((el) => (el.hidden = !AI_ENABLED));
   document.querySelectorAll("[data-app-admin]").forEach((el) => (el.hidden = !isAppAdmin()));
 }
@@ -590,6 +595,7 @@ function go(hash) { if (location.hash === hash) route(); else location.hash = ha
 
 async function route() {
   document.body.classList.remove("darts-mode");
+  if (state.user && approved()) drawPickers();   // the game list shows "Darts" while on the darts page
   if (avatarCache.gid !== state.gameId && state.gameId && approved()) loadAvatars().then(() => { if (Object.keys(avatarCache.map).length) route(); });
   stopListeners(state.viewSubs);
   const r = parseRoute();
@@ -1570,7 +1576,7 @@ async function newRoomDialog() {
       h("span", { class: "small muted" }, "Add-ons in this game (tick what you're playing with)"), comps,
       h("label", { class: "row small" }, remember, h("span", {}, isHouseAdmin() ? "Use this choice as the default for new rooms in this house" : "Use this choice as my default on this phone"))) : null,
     h("label", { class: "row" }, meToo, h("span", {}, "I'm playing too (add me as a player)")),
-    (game()?.civs?.length || components().length) ? h("label", { class: "row" }, randomCivs, h("span", {}, "Deal factions at random (from the add-ons ticked above)")) : null,
+    (game()?.civs?.length || components().length) ? h("label", { class: "row" }, randomCivs, h("span", {}, "Deal factions at random when the game starts (from the add-ons ticked above)")) : null,
     h("p", { class: "muted small" }, "You can add the other players inside the room.")), [
     { label: "Open room", class: "primary", run: async () => {
       try {
@@ -1579,7 +1585,6 @@ async function newRoomDialog() {
         const chosen = comps ? comps.value() : houseOwnedIds();
         if (comps && remember.checked) await saveRoomDefault(chosen);
         try { localStorage.setItem("randomCivs", randomCivs.checked ? "1" : "0"); } catch {}
-        if (randomCivs.checked) dealCivs(players, chosen, false);
         return await createRoom(title.value.trim() || game().name, sets.value, players, chosen, { randomCivs: randomCivs.checked });
       } catch (e) { fail(e); return false; }
     } },
@@ -1838,7 +1843,6 @@ function prepPanel(r) {
       const list = current();
       if (list.some((x) => x.playerId === p.playerId || (!x.npc && x.name.toLowerCase() === p.name.toLowerCase()))) return toast(`${p.name} is already in this game.`);
       list.push({ ...p, civ: "" });
-      if (r.randomCivs) dealCivs(list, roomComps, false);
       name.value = "";
       await save(list);
     } catch (e) { fail(e); }
@@ -1926,7 +1930,6 @@ async function playersDialog(r) {
       if (list.some((x) => x.playerId === p.playerId || (!x.npc && x.name.toLowerCase() === p.name.toLowerCase()))) return toast(`${p.name} is already in this game.`);
       const entry = { ...p, civ: newCiv.value.trim() };
       list.push(entry);
-      if (r.randomCivs && !entry.civ && dealCivs(list, roomComps, false)) toast("Not enough factions left for everyone.");
       newName.value = ""; newCiv.value = ""; drawRows(); newName.focus();
     } catch (e) { fail(e); }
   };

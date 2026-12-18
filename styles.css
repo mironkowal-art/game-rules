@@ -289,3 +289,4 @@ button.big.primary { font-size: 1.1rem; }
 .room-tabs { display: flex; gap: .3rem; overflow-x: auto; margin: .2rem 0 -.2rem; }
 .room-tab { flex: 1 0 auto; border-radius: 10px 10px 0 0; border-bottom: 0; background: transparent; color: var(--muted, #9aa4b2); padding: .7rem 1rem; font-weight: 600; }
 .room-tab.on { background: var(--panel, #1a2130); color: inherit; box-shadow: inset 0 3px 0 var(--accent); }
+.app-version { opacity: .6; font-size: .75rem; }
