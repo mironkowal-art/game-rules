@@ -1,5 +1,6 @@
 import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL, APP_CHECK_SITE_KEY } from "./config.js";
 import { loadAI } from "./ai.js";
+import { MODES as DART_MODES, replay as dartsReplay, standings as dartsStandings, dartLabel, validThrow } from "./darts-engine.js";
 import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
   signOut, sendPasswordResetEmail, connectAuthEmulator, signInAnonymously,
@@ -577,6 +578,7 @@ function parseRoute() {
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 
 async function route() {
+  document.body.classList.remove("darts-mode");
   if (avatarCache.gid !== state.gameId && state.gameId && approved()) loadAvatars().then(() => { if (Object.keys(avatarCache.map).length) route(); });
   stopListeners(state.viewSubs);
   const r = parseRoute();
@@ -593,6 +595,7 @@ async function route() {
     if (r.name === "houses") return viewHouses();
     if (!house()) return viewHouses();
     if (r.name === "house") return viewHouseSettings();
+    if (r.name === "darts") return viewDarts();
     if (!game()) return viewNoGame();
     switch (r.name) {
       case "sets": return viewSets(r.id);
@@ -887,7 +890,7 @@ async function deleteHouse(hs) {
     const del = async (path) => { for (const d of (await getDocs(collection(db, ...path))).docs) await deleteDoc(d.ref); };
     for (const r of (await getDocs(collection(db, "houses", hs.id, "rooms"))).docs) await del(["houses", hs.id, "rooms", r.id, "decisions"]);
     for (const r of (await getDocs(collection(db, "houses", hs.id, "houseRules"))).docs) await del(["houses", hs.id, "houseRules", r.id, "history"]);
-    for (const c of ["rooms", "houseRules", "rulesets", "players"]) await del(["houses", hs.id, c]);
+    for (const c of ["rooms", "houseRules", "rulesets", "players", "votes", "darts"]) await del(["houses", hs.id, c]);
     await deleteDoc(doc(db, "houses", hs.id));
     state.houseId = ""; localStorage.removeItem("houseId");
     toast("House deleted."); go("#/houses");
@@ -2759,12 +2762,220 @@ function aiModelPanel() {
     out);
 }
 
+
+/* ================================================================== darts */
+
+// One phone keeps score, like a chalkboard app. The game in progress lives on this device (it survives a reload);
+// finished games are saved to the house (houses/{hid}/darts) for the history and the leaderboard.
+const dartsKey = () => `darts-live-${state.houseId}`;
+const dartsLoad = () => { try { return JSON.parse(localStorage.getItem(dartsKey()) || "null"); } catch { return null; } };
+const dartsStore = (g) => { try { g ? localStorage.setItem(dartsKey(), JSON.stringify(g)) : localStorage.removeItem(dartsKey()); } catch {} };
+const dartsPrefs = () => { try { return JSON.parse(localStorage.getItem("darts-prefs") || "{}"); } catch { return {}; } };
+const dartsUi = { mult: 1, history: [], sub: null };
+const MARK = ["", "/", "✕", "ⓧ"];
+
+function viewDarts() {
+  stopListeners(state.viewSubs);
+  state.viewSubs.push(onSnapshot(hcol("darts"), (snap) => {
+    dartsUi.history = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (toDate(b.createdAt)?.getTime() || Date.now()) - (toDate(a.createdAt)?.getTime() || Date.now()));
+    if (!dartsLoad() && document.querySelector(".darts-setup")) dartsSetup();
+  }, () => {}));
+  const g = dartsLoad();
+  return g ? dartsBoard(g) : dartsSetup();
+}
+
+function dartsSetup(preset = null) {
+  const prefs = dartsPrefs();
+  let mode = preset?.mode || prefs.mode || "cutthroat";
+  let doubleOut = preset?.doubleOut ?? prefs.doubleOut ?? true;
+  let chosen = (preset?.players || prefs.players || []).map((p) => ({ name: p.name, playerId: p.playerId || null }));
+  const box = h("div", { class: "stack" });
+  const draw = () => {
+    const modeRow = h("div", { class: "chips" }, Object.entries(DART_MODES).map(([id, m]) =>
+      h("button", { class: "chip" + (id === mode ? " on" : ""), onclick: () => { mode = id; draw(); } }, m.label)));
+    const known = state.players || [];
+    const isOn = (p) => chosen.some((c) => (c.playerId && c.playerId === p.id) || c.name === p.name);
+    const nameIn = h("input", { type: "text", placeholder: "Add a name", maxlength: 30, onkeydown: (e) => { if (e.key === "Enter") addName(); } });
+    const addName = () => { const n = nameIn.value.trim(); if (!n) return; if (chosen.length >= 8) return toast("8 players at most.", true);
+      const p = known.find((k) => k.name.toLowerCase() === n.toLowerCase());
+      if (!chosen.some((c) => c.name.toLowerCase() === n.toLowerCase())) chosen.push({ name: p?.name || n, playerId: p?.id || null }); draw(); };
+    const move = (i, d) => { const j = i + d; if (j < 0 || j >= chosen.length) return; [chosen[i], chosen[j]] = [chosen[j], chosen[i]]; draw(); };
+    box.replaceChildren(
+      h("div", { class: "panel stack darts-setup" },
+        h("h2", {}, "🎯 New darts game"),
+        modeRow,
+        h("p", { class: "muted small" }, DART_MODES[mode].help),
+        DART_MODES[mode].kind === "x01" ? h("label", { class: "row" }, h("input", { type: "checkbox", checked: doubleOut, onchange: (e) => { doubleOut = e.target.checked; } }), h("span", {}, "Double out")) : null,
+        h("h3", {}, "Players"),
+        known.length ? h("div", { class: "chips" }, known.map((p) => h("button", { class: "chip" + (isOn(p) ? " on" : ""), onclick: () => {
+          if (isOn(p)) chosen = chosen.filter((c) => !((c.playerId && c.playerId === p.id) || c.name === p.name));
+          else if (chosen.length < 8) chosen.push({ name: p.name, playerId: p.id });
+          draw(); } }, p.name))) : null,
+        h("div", { class: "row" }, h("div", { class: "grow" }, nameIn), h("button", { onclick: addName }, "Add")),
+        chosen.length ? h("ol", { class: "darts-order" }, chosen.map((c, i) => h("li", { class: "row" },
+          h("span", { class: "grow" }, c.name, i === 0 ? h("span", { class: "muted small" }, " · throws first") : null),
+          h("button", { class: "small-btn", "aria-label": "Move up", onclick: () => move(i, -1) }, "↑"),
+          h("button", { class: "small-btn", "aria-label": "Move down", onclick: () => move(i, 1) }, "↓"),
+          h("button", { class: "small-btn", "aria-label": "Remove", onclick: () => { chosen.splice(i, 1); draw(); } }, "✕")))) : h("p", { class: "muted small" }, "Pick players above or add names."),
+        h("div", { class: "row" },
+          chosen.length > 1 ? h("button", { onclick: () => { chosen = chosen.map((c) => [Math.random(), c]).sort((a, b) => a[0] - b[0]).map((x) => x[1]); draw(); } }, "🎲 Shuffle order") : null,
+          h("button", { class: "primary", disabled: !chosen.length, onclick: () => {
+            try { localStorage.setItem("darts-prefs", JSON.stringify({ mode, doubleOut, players: chosen })); } catch {}
+            const g = { id: randomCode(), mode, doubleOut, players: chosen, throws: [], startedAt: Date.now() };
+            dartsStore(g); dartsBoard(g);
+          } }, "Start"))),
+      dartsHistoryPanel());
+  };
+  draw();
+  render(box);
+}
+
+function dartsBoard(g) {
+  const st = dartsReplay(g);
+  const mode = DART_MODES[g.mode];
+  const N = g.players.length;
+  const save = () => { dartsStore(g); dartsBoard(g); };
+  const throwDart = (n, m) => {
+    if (st.winner !== null) return;
+    const t = { n, m: n === 0 ? 1 : m };
+    if (!validThrow(t)) return toast("That isn't on the board.", true);
+    g.throws.push(t); dartsUi.mult = 1;
+    const after = dartsReplay(g);
+    if (after.winner !== null) { dartsStore(g); dartsSaveResult(g, after); }
+    else if (after.bust && after.lastBust === st.cur) toast(`Bust! ${g.players[st.cur].name} goes back to ${after.scores[st.cur]}.`);
+    save();
+  };
+  const undo = async () => {
+    if (!g.throws.length) return;
+    if (g.savedId) {
+      try { await deleteDoc(hdoc("darts", g.savedId)); } catch (e) { return fail(e); }
+      delete g.savedId;
+    }
+    g.throws.pop(); dartsUi.mult = 1; save();
+  };
+  const endTurn = () => { if (st.winner === null) { g.throws.push({ end: true }); save(); } };
+  const quit = async () => {
+    if (g.throws.length && st.winner === null && !(await confirmBox("Quit this game?", "The score so far isn't saved.", "Quit", true))) return;
+    dartsStore(null); document.body.classList.remove("darts-mode"); dartsSetup(g);
+  };
+  const multBtn = (m, label) => h("button", { class: "mult" + (dartsUi.mult === m ? " on" : ""), onclick: () => { dartsUi.mult = dartsUi.mult === m ? 1 : m; dartsBoard(g); } }, label);
+  const nameCell = (i) => h("div", { class: "darts-name" + (i === st.cur && st.winner === null ? " cur" : "") + (i === st.winner ? " won" : "") },
+    h("div", { class: "who" }, i === st.winner ? "🏆 " : "", g.players[i].name),
+    h("div", { class: "score" }, String(st.scores[i])),
+    h("div", { class: "muted small" }, mode.kind === "cricket" ? `${st.stats[i].mpr} MPR` : `avg ${st.stats[i].avg}`));
+
+  let board;
+  if (mode.kind === "cricket") {
+    const cols = N === 2 ? [0, "n", 1] : ["n", ...g.players.map((_, i) => i)];
+    const closedByAll = (n) => g.players.every((_, i) => st.marks[i][n] >= 3);
+    board = h("table", { class: "darts-board" + (N === 2 ? " two" : "") },
+      h("thead", {}, h("tr", {}, cols.map((c) => c === "n" ? h("th", { class: "num" }) : h("th", {}, nameCell(c))))),
+      h("tbody", {}, st.targets.map((n) => h("tr", { class: closedByAll(n) ? "dead" : "" }, cols.map((c) => c === "n"
+        ? h("th", { class: "num" }, n === 25 ? "B" : String(n))
+        : h("td", { class: "mark" + (c === st.cur && st.winner === null ? " cur" : ""), onclick: c === st.cur ? () => throwDart(n, dartsUi.mult) : null },
+          MARK[Math.min(3, st.marks[c][n])]))))));
+  } else {
+    board = h("div", { class: "darts-x01" }, g.players.map((_, i) => nameCell(i)));
+  }
+
+  const turnDarts = st.winner === null ? st.turn : [];
+  const strip = h("div", { class: "darts-turn row" },
+    st.winner === null ? h("strong", {}, g.players[st.cur].name) : h("strong", {}, `🏆 ${g.players[st.winner].name} wins!`),
+    st.winner === null ? h("span", { class: "darts-dots" }, [0, 1, 2].map((k) => h("span", { class: "dot" + (k < turnDarts.length ? " used" : "") }, turnDarts[k] ? dartLabel(turnDarts[k]) : "·"))) : null,
+    h("span", { class: "muted small grow right" }, `Round ${st.round}`));
+
+  const pad = st.winner !== null ? dartsResult(g, st) : h("div", { class: "darts-pad stack" },
+    h("div", { class: "row mults" }, multBtn(2, "Double"), multBtn(3, "Treble")),
+    mode.kind === "cricket"
+      ? h("div", { class: "pad-grid seven" }, [20, 19, 18, 17, 16, 15].map((n) => h("button", { class: "num-btn", onclick: () => throwDart(n, dartsUi.mult) }, `${["", "", "D", "T"][dartsUi.mult]}${n}`)),
+          h("button", { class: "num-btn", disabled: dartsUi.mult === 3, onclick: () => throwDart(25, dartsUi.mult) }, dartsUi.mult === 2 ? "Bull" : "25"))
+      : h("div", { class: "pad-grid" }, Array.from({ length: 20 }, (_, k) => k + 1).map((n) => h("button", { class: "num-btn", onclick: () => throwDart(n, dartsUi.mult) }, `${["", "", "D", "T"][dartsUi.mult]}${n}`)),
+          h("button", { class: "num-btn", disabled: dartsUi.mult === 3, onclick: () => throwDart(25, dartsUi.mult) }, dartsUi.mult === 2 ? "Bull" : "25")),
+    h("div", { class: "row" },
+      h("button", { class: "grow", onclick: () => throwDart(0, 1) }, "Miss"),
+      h("button", { class: "grow", disabled: !g.throws.length, onclick: undo }, "↶ Undo"),
+      h("button", { class: "grow", onclick: endTurn }, "End turn")));
+
+  document.body.classList.add("darts-mode");
+  render(h("div", { class: "stack darts" },
+    h("div", { class: "spread darts-top" }, h("strong", {}, `🎯 ${mode.label}${mode.kind === "x01" && g.doubleOut ? " · double out" : ""}`),
+      h("button", { class: "small-btn", onclick: quit }, st.winner !== null ? "Close" : "Quit")),
+    board, strip, pad));
+}
+
+function dartsResult(g, st) {
+  const order = dartsStandings(g, st);
+  const mode = DART_MODES[g.mode];
+  const rematch = () => {
+    const players = g.players.slice(1).concat(g.players[0]);  // the next player starts
+    const ng = { id: randomCode(), mode: g.mode, doubleOut: g.doubleOut, players, throws: [], startedAt: Date.now() };
+    dartsStore(ng); dartsBoard(ng);
+  };
+  return h("div", { class: "panel stack" },
+    h("table", {}, h("tbody", {}, order.map((i, place) => h("tr", {},
+      h("td", {}, place === 0 ? "🏆" : `${place + 1}.`), h("td", {}, g.players[i].name),
+      h("td", { class: "right" }, String(st.scores[i])),
+      h("td", { class: "right muted small" }, mode.kind === "cricket" ? `${st.stats[i].mpr} MPR` : `avg ${st.stats[i].avg}`),
+      h("td", { class: "right muted small" }, `${st.stats[i].darts} darts`))))),
+    h("p", { class: "muted small" }, g.savedId ? "Saved to the house's darts history." : "Saving…"),
+    h("div", { class: "row" },
+      h("button", { class: "primary", onclick: rematch }, "Rematch"),
+      h("button", { onclick: () => { dartsStore(null); document.body.classList.remove("darts-mode"); dartsSetup(g); } }, "New game"),
+      h("button", { onclick: async () => { if (g.savedId) { try { await deleteDoc(hdoc("darts", g.savedId)); } catch (e) { return fail(e); } delete g.savedId; } g.throws.pop(); dartsStore(g); dartsBoard(g); } }, "↶ Undo last dart")));
+}
+
+async function dartsSaveResult(g, st) {
+  if (g.savedId) return;
+  const order = dartsStandings(g, st);
+  const players = g.players.map((p, i) => ({ name: p.name, playerId: p.playerId || null, score: st.scores[i], darts: st.stats[i].darts,
+    place: order.indexOf(i) + 1, ...(st.kind === "cricket" ? { mpr: st.stats[i].mpr } : { avg: st.stats[i].avg }) }));
+  const ref = doc(hcol("darts"));
+  g.savedId = ref.id; dartsStore(g);
+  try {
+    await setDoc(ref, { mode: g.mode, doubleOut: !!g.doubleOut, players, winner: g.players[st.winner].name,
+      winnerPlayerId: g.players[st.winner].playerId || null, rounds: st.round, createdAt: serverTimestamp(), createdBy: uid(), createdByName: myName() });
+    if (document.querySelector(".darts")) dartsBoard(g);
+  } catch (e) { delete g.savedId; dartsStore(g); fail(e); }
+}
+
+function dartsHistoryPanel() {
+  const list = dartsUi.history;
+  if (!list.length) return h("div", { class: "panel" }, h("h2", {}, "Darts history"), h("p", { class: "muted small" }, "Finished games show up here, with a leaderboard."));
+  const byMode = {};
+  for (const r of list) for (const p of r.players || []) {
+    const m = (byMode[r.mode] ||= {});
+    const k = p.playerId || p.name.toLowerCase();
+    const row = (m[k] ||= { name: p.name, played: 0, wins: 0, best: null });
+    row.played++; if (p.place === 1) row.wins++;
+    const stat = p.mpr ?? p.avg;
+    if (stat != null && (row.best == null || stat > row.best)) row.best = stat;
+  }
+  const canDelete = (r) => r.createdBy === uid() || isHouseAdmin();
+  return h("div", { class: "panel stack" },
+    h("h2", {}, "Darts leaderboard"),
+    Object.entries(byMode).map(([m, rows]) => h("div", { class: "stack" },
+      h("h3", {}, DART_MODES[m]?.label || m),
+      h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Player"), h("th", { class: "right" }, "Wins"), h("th", { class: "right" }, "Played"), h("th", { class: "right" }, "Win %"), h("th", { class: "right" }, DART_MODES[m]?.kind === "x01" ? "Best avg" : "Best MPR"))),
+        h("tbody", {}, Object.values(rows).sort((a, b) => b.wins - a.wins || b.wins / b.played - a.wins / a.played).map((r) => h("tr", {},
+          h("td", {}, r.name), h("td", { class: "right" }, String(r.wins)), h("td", { class: "right" }, String(r.played)),
+          h("td", { class: "right" }, `${Math.round((100 * r.wins) / r.played)}%`), h("td", { class: "right" }, r.best ?? "–"))))))),
+    h("h2", {}, "Recent games"),
+    h("table", {}, h("tbody", {}, list.slice(0, 25).map((r) => h("tr", {},
+      h("td", { class: "small" }, fmtDate(r.createdAt)),
+      h("td", { class: "small muted" }, DART_MODES[r.mode]?.label || r.mode),
+      h("td", {}, "🏆 ", r.winner, h("span", { class: "muted small" }, (r.players || []).filter((p) => p.place !== 1).sort((a, b) => a.place - b.place).map((p) => ` · ${p.name} ${p.score}`).join(""))),
+      h("td", {}, canDelete(r) ? h("button", { class: "small-btn danger", "aria-label": "Delete game", onclick: async () => {
+        if (await confirmBox("Delete this darts game?", "It's removed from the history and the leaderboard.", "Delete", true)) deleteDoc(hdoc("darts", r.id)).catch(fail);
+      } }, "✕") : null))))));
+}
+
 /* ================================================================ backups */
 
 // A backup is a list of { path, data } for every document of the houses: the house itself, its rule sets,
 // house rules (with history), players, votes, and game rooms (with decisions). Dates are kept as { __ts }.
 // Photos are left out (they're large). Snapshots are saved in Firestore (backups/…), app admins only.
-const HOUSE_SUBS = { rulesets: [], players: [], votes: [], houseRules: ["history"], rooms: ["decisions"] };
+const HOUSE_SUBS = { rulesets: [], players: [], votes: [], darts: [], houseRules: ["history"], rooms: ["decisions"] };
 const BACKUP_KEEP = 30, BACKUP_EVERY_H = 20, PART = 400000;
 const encTs = (v) => (v?.toDate ? { __ts: v.toDate().toISOString() } : Array.isArray(v) ? v.map(encTs)
   : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encTs(x)])) : v);

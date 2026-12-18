@@ -185,6 +185,16 @@ service cloud.firestore {
         allow delete: if houseAdmin(hid);
       }
 
+      // Finished darts games (scored on one phone, saved for the history and leaderboard).
+      match /darts/{did} {
+        allow read: if inHouse(hid);
+        allow create: if inHouse(hid) && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.players is list && request.resource.data.players.size() >= 1 && request.resource.data.players.size() <= 8
+          && shortText(request.resource.data.winner, 60);
+        allow update: if false;
+        allow delete: if houseAdmin(hid) || (inHouse(hid) && resource.data.createdBy == request.auth.uid);
+      }
+
       // Game rooms.
       match /rooms/{roomId} {
         function room() { return get(/databases/$(database)/documents/houses/$(hid)/rooms/$(roomId)).data; }

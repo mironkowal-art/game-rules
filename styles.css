@@ -221,3 +221,38 @@ h2.inline { display: inline; }
 
 .install-btn { font-size: .85rem; padding: .3rem .7rem; border-radius: 999px; background: transparent; border: 1px solid var(--accent); color: var(--accent); white-space: nowrap; }
 .install-btn:hover { background: #f2a5411a; }
+
+/* darts */
+.darts-board { width: 100%; border-collapse: separate; border-spacing: 3px; table-layout: fixed; }
+.darts-board th, .darts-board td { text-align: center; padding: 0; }
+.darts-board th.num { width: 3.2rem; font-size: 1.5rem; font-weight: 800; color: var(--accent); }
+.darts-board td.mark { height: 3rem; font-size: 2rem; font-weight: 700; background: #ffffff08; border-radius: 8px; line-height: 1; user-select: none; }
+.darts-board td.mark.cur { background: #f2a54122; cursor: pointer; }
+.darts-board tr.dead td.mark, .darts-board tr.dead th.num { opacity: .35; }
+.darts-board tr.dead th.num { text-decoration: line-through; }
+.darts-name { padding: .4rem .3rem; border-radius: 10px; border: 2px solid transparent; }
+.darts-name.cur { border-color: var(--accent); background: #f2a54114; }
+.darts-name.won { border-color: #4ade80; }
+.darts-name .who { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.darts-name .score { font-size: 1.8rem; font-weight: 800; line-height: 1.1; }
+.darts-x01 { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: .5rem; text-align: center; }
+.darts-x01 .score { font-size: 2.6rem; }
+.darts-turn { align-items: center; gap: .6rem; flex-wrap: wrap; }
+.darts-dots { display: inline-flex; gap: .35rem; }
+.darts-dots .dot { min-width: 2.6rem; text-align: center; padding: .15rem .4rem; border-radius: 6px; background: #ffffff0d; font-variant-numeric: tabular-nums; }
+.darts-dots .dot.used { background: #f2a54133; }
+.darts-pad .mults button { flex: 1; }
+.darts-pad .mult.on { background: var(--accent); color: #111; border-color: var(--accent); }
+.pad-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: .4rem; }
+.pad-grid.seven { grid-template-columns: repeat(4, 1fr); }
+.num-btn { font-size: 1.25rem; font-weight: 700; padding: .8rem 0; }
+.darts-order { margin: 0; padding-left: 1.4rem; }
+.darts-order li { margin: .25rem 0; }
+.right { text-align: right; }
+
+/* while a darts game is on: the scoreboard fills the screen */
+body.darts-mode header, body.darts-mode #offline:not([hidden]) ~ header, body.darts-mode .room-banner { display: none; }
+body.darts-mode main { padding-top: .4rem; }
+.darts { gap: .55rem; }
+.darts-top { align-items: center; }
+@media (max-height: 760px) { .darts-board td.mark { height: 2.5rem; font-size: 1.6rem; } .num-btn { padding: .6rem 0; } }
