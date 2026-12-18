@@ -1,5 +1,6 @@
 import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL, APP_CHECK_SITE_KEY } from "./config.js";
 import { loadAI } from "./ai.js";
+import { FORMAT_GUIDE, validateRulesData, promptOverview, promptSetup, promptNotes, promptTranscribe, pagesBlock, slug } from "./game-format.js";
 import { MODES as DART_MODES, replay as dartsReplay, standings as dartsStandings, dartLabel, validThrow } from "./darts-engine.js";
 import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
@@ -267,9 +268,19 @@ function snippet(text, q, len = 140) {
 /* Page text is light markdown: "### heading", "- item" / "1. item" lists, blank-line paragraphs. Older raw text still shows fine. */
 function mdBlocks(text, q, book) {
   const out = [];
+  const isRow = (l) => / \| /.test(l) && !/^\s*(- |#)/.test(l);
+  let table = null;
+  const cells = (l) => l.split(" | ").map((c) => h("td", {}, highlight(c.trim(), q)));
   for (const block of (text || "").split(/\n{2,}/)) {
     const lines = block.split("\n").filter((l) => l.trim());
     if (!lines.length) continue;
+    // table rows ("a | b | c"), even when the PDF left blank lines between them
+    if (lines.every(isRow)) {
+      if (!table) { table = h("tbody"); out.push(h("div", { class: "md-table" }, h("table", {}, table))); }
+      lines.forEach((l) => table.append(h("tr", {}, cells(l))));
+      continue;
+    }
+    table = null;
     if (lines.length === 1 && /^#{1,4}\s/.test(lines[0])) { out.push(h("h3", { class: "md-h" }, highlight(lines[0].replace(/^#+\s*/, ""), q))); continue; }
     if (lines.every((l) => /^\s*(- |\d{1,2}[.)] |[a-z][.)] )/.test(l))) {
       const numbered = lines.every((l) => /^\s*\d/.test(l));
@@ -538,7 +549,7 @@ function drawPickers() {
   }
   if (state.games.length) {
     const gs = h("select", { "aria-label": "Game", onchange: () => {
-      if (gs.value === "__add") { gs.value = state.gameId; go("#/admin"); return; }
+      if (gs.value === "__add") { gs.value = state.gameId; go("#/addgame"); return; }
       selectGame(gs.value);
     } }, state.games.map((g) => h("option", { value: g.id }, g.name)),
       isAppAdmin() ? [h("option", { disabled: true }, "──────────"), h("option", { value: "__add" }, "＋ Add a game…")] : null);
@@ -592,6 +603,7 @@ async function route() {
     if (r.name === "join") return viewJoin(r.id, r.sub);
     if (r.name === "accounts") return isAppAdmin() ? viewAccounts() : go("#/rules");
     if (r.name === "admin") return isAppAdmin() ? viewAdmin() : go("#/rules");
+    if (r.name === "addgame") return isAppAdmin() ? viewAddGame() : go("#/rules");
     if (r.name === "houses") return viewHouses();
     if (!house()) return viewHouses();
     if (r.name === "house") return viewHouseSettings();
@@ -2823,6 +2835,213 @@ function aiModelPanel() {
     out);
 }
 
+
+
+/* =============================================================== add a game */
+
+// Two ways in: ready-made files (.rules.json + .pictures.json), or rulebook PDFs that the app reads
+// (text + page pictures) and Gemini turns into game info, following FORMAT_GUIDE (game-format.js).
+const addUi = { books: [], name: "", language: "", hint: "", pictures: true, read: null, info: null, json: "", log: [] };
+let pdfMod = null;
+const pdfLib = async () => (pdfMod ||= await import("./pdf-import.js"));
+
+async function waitForGame(gid, ms = 15000) {
+  const t0 = Date.now();
+  while (!state.games.some((g) => g.id === gid)) { if (Date.now() - t0 > ms) throw new Error("The game didn't show up after saving. Reload and import the pictures file again."); await new Promise((r) => setTimeout(r, 300)); }
+}
+
+async function importGameFiles(files, say) {
+  const parsed = [];
+  for (const f of files) {
+    say(`Reading ${f.name}…`);
+    try { parsed.push({ name: f.name, data: JSON.parse(await f.text()) }); } catch { throw new Error(`${f.name} isn't valid JSON.`); }
+  }
+  const rules = parsed.filter((x) => x.data.format === "rules-data/2");
+  const pics = parsed.filter((x) => x.data.format === "page-images/1");
+  const other = parsed.filter((x) => !rules.includes(x) && !pics.includes(x));
+  if (other.length) throw new Error(`${other.map((x) => x.name).join(", ")}: not a rules or pictures file for this app.`);
+  for (const r of rules) {
+    const v = validateRulesData(r.data);
+    if (v.errors.length) throw new Error(`${r.name}: ${v.errors.join(" ")}`);
+    if (v.warnings.length && !(await confirmBox(`${r.name}: ${v.warnings.length} thing(s) to check`, h("ul", { class: "small" }, v.warnings.slice(0, 12).map((w) => h("li", {}, w))), "Import anyway"))) return say("Import cancelled.");
+    await importRules(r.data, say);
+  }
+  for (const p of pics) { await waitForGame(p.data.game); await importPictures(p.data, say); }
+  return rules[0]?.data.game.id || pics[0]?.data.game;
+}
+
+function viewAddGame() {
+  const status = h("p", { class: "small muted" });
+  const say = (t) => { status.textContent = t; };
+  const ready = h("input", { type: "file", accept: ".json,application/json", multiple: true });
+  const guideBtn = h("div", { class: "row" },
+    h("button", { onclick: () => download("game-rules-format-guide.md", FORMAT_GUIDE, "text/markdown") }, "Download the instructions"),
+    h("button", { onclick: () => navigator.clipboard.writeText(FORMAT_GUIDE).then(() => toast("Copied. Paste it into the AI with your PDFs.")).catch(fail) }, "Copy them"));
+  render(h("div", { class: "stack" },
+    h("h1", {}, "Add a game"),
+    h("div", { class: "panel stack" },
+      h("h2", {}, "1 · I have the game files"),
+      h("p", { class: "small muted" }, "Pick the game's .rules.json and, if you have it, its .pictures.json (both at once is fine). The rules go in first, then the pictures."),
+      ready,
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: async (e) => {
+        if (!ready.files.length) return toast("Choose the files first.", true);
+        e.currentTarget.disabled = true;
+        try { const gid = await importGameFiles([...ready.files], say); if (gid) { selectGame(gid); toast("Game added."); } } catch (err) { say(err.message); fail(err); }
+        e.target.disabled = false;
+      } }, "Import")),
+      status),
+    AI_ENABLED ? addFromPdfPanel() : h("div", { class: "panel" }, h("h2", {}, "2 · From rulebook PDFs"), h("p", { class: "muted small" }, "This needs the AI, which is switched off in config.js.")),
+    h("div", { class: "panel stack" },
+      h("h2", {}, "3 · Prepare the files with another AI"),
+      h("p", { class: "small" }, "The instructions the app gives Gemini, written out in full. Give them to any AI (Claude, ChatGPT, Gemini…) together with the rulebook PDFs and ask for the .rules.json file, then import it in step 1. Bigger AIs usually do a better job on long or messy rulebooks."),
+      guideBtn)));
+}
+
+function addFromPdfPanel() {
+  const box = h("div", { class: "panel stack" });
+  const log = h("div", { class: "small muted add-log" });
+  const say = (t) => { addUi.log.push(t); log.replaceChildren(...addUi.log.slice(-6).map((x) => h("div", {}, x))); };
+  const draw = () => {
+    const pdfIn = h("input", { type: "file", accept: "application/pdf,.pdf", multiple: true, onchange: () => {
+      for (const f of pdfIn.files) {
+        const base = f.name.replace(/\.pdf$/i, "").replace(/^[0-9a-f]{8}-/, "").replace(/[_]+/g, " ").trim();
+        addUi.books.push({ file: f, title: base, short: base.slice(0, 18), id: "" });
+      }
+      addUi.read = null; addUi.info = null; draw();
+    } });
+    const bookRows = addUi.books.map((b, i) => h("div", { class: "row add-book" },
+      h("span", { class: "small muted" }, `${i + 1}.`),
+      h("div", { class: "grow stack" },
+        h("input", { type: "text", value: b.title, placeholder: "Full title (edition)", "aria-label": "Book title", oninput: (e) => { b.title = e.target.value; } }),
+        h("div", { class: "row" }, h("input", { type: "text", value: b.short, placeholder: "Short name", "aria-label": "Short name", maxlength: 20, oninput: (e) => { b.short = e.target.value; } }),
+          h("span", { class: "small muted" }, `${b.file.name} · ${(b.file.size / 1048576).toFixed(1)} MB`))),
+      h("button", { class: "small-btn", "aria-label": "Remove", onclick: () => { addUi.books.splice(i, 1); addUi.read = null; draw(); } }, "✕")));
+    const read = addUi.read;
+    const empty = read ? read.pages.filter((p) => p.chars < 30) : [];
+    box.replaceChildren(
+      h("h2", {}, "2 · From rulebook PDFs (AI builds the game)"),
+      h("p", { class: "small muted" }, "The app reads each PDF here on this device: the text of every page and a picture of it. Then Gemini works out the factions, add-ons, ways to win, setup, contradictions and open questions. You check the result before anything is saved."),
+      h("div", { class: "row" },
+        h("div", { class: "grow" }, h("input", { type: "text", value: addUi.name, placeholder: "Game name, e.g. Lords of Waterdeep", "aria-label": "Game name", oninput: (e) => { addUi.name = e.target.value; } })),
+        h("div", {}, h("input", { type: "text", value: addUi.language, placeholder: "Language (e.g. Polish)", "aria-label": "Language", oninput: (e) => { addUi.language = e.target.value; } }))),
+      h("textarea", { rows: 2, placeholder: "Anything the AI should know (optional): which book is an expansion, a variant you never play…", oninput: (e) => { addUi.hint = e.target.value; } }, addUi.hint),
+      h("div", { class: "stack" }, h("strong", {}, "Rulebooks (one PDF each: base rules, expansions, FAQ…)"), bookRows, pdfIn),
+      h("label", { class: "row" }, h("input", { type: "checkbox", checked: addUi.pictures, onchange: (e) => { addUi.pictures = e.target.checked; } }), h("span", { class: "small" }, "Also make page pictures (for the “Original page” switch)")),
+      h("div", { class: "row" },
+        h("button", { class: read ? "" : "primary", disabled: !addUi.books.length, onclick: (e) => run(e, readPdfs) }, read ? "Read the PDFs again" : "Read the PDFs"),
+        read && empty.length && addUi.pictures ? h("button", { onclick: (e) => run(e, () => transcribe(empty)) }, `Let the AI read ${empty.length} page(s) without text`) : null,
+        read ? h("button", { class: addUi.info ? "" : "primary", onclick: (e) => run(e, buildInfo) }, addUi.info ? "Build the game info again" : "Build the game info with AI") : null),
+      read ? h("p", { class: "small" }, `Read ${read.pages.length} pages from ${addUi.books.length} PDF(s): ${read.pages.filter((p) => p.chars >= 30).length} with text${empty.length ? `, ${empty.length} without (pictures or scans${addUi.pictures ? "; the AI can read those from their pictures" : ""})` : ""}.`) : null,
+      log,
+      addUi.info ? reviewPanel() : null);
+  };
+  const run = async (e, fn) => {
+    const btn = e.currentTarget; btn.disabled = true;
+    try { await fn(); } catch (err) { say(`✗ ${err.message}`); fail(err); }
+    btn.disabled = false; draw();
+  };
+  const books = () => {
+    const used = new Set();
+    return addUi.books.map((b, i) => {
+      let id = slug(b.short || b.title, 12); if (used.has(id)) id = `${id}${i + 1}`; used.add(id);
+      return { id, short: (b.short || b.title).slice(0, 20), title: b.title || b.short, aliases: [] };
+    });
+  };
+  const readPdfs = async () => {
+    const { readPdf } = await pdfLib();
+    const bs = books(); const pages = [], images = [];
+    for (let i = 0; i < addUi.books.length; i++) {
+      const r = await readPdf(addUi.books[i].file, { book: bs[i].id, pictures: addUi.pictures, progress: say });
+      pages.push(...r.pages); images.push(...r.images);
+      say(`✓ ${addUi.books[i].file.name}: ${r.pageCount} pages`);
+    }
+    addUi.read = { books: bs, pages, images }; addUi.info = null;
+  };
+  const transcribe = async (list) => {
+    const ai = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
+    let n = 0;
+    for (const p of list) {
+      const img = addUi.read.images.find((x) => x.book === p.book && x.page === p.page);
+      if (!img) continue;
+      say(`AI reading ${p.book} p.${p.page} (${++n} of ${list.length})…`);
+      const r = await ai.json([{ text: promptTranscribe(addUi.language) }, { inlineData: { mimeType: "image/webp", data: img.data.split(",")[1] } }]);
+      p.text = String(r?.text || "").trim(); p.headings = Array.isArray(r?.headings) ? r.headings.map(String).slice(0, 30) : [];
+      p.chars = p.text.replace(/\s/g, "").length; p.aiRead = true;
+    }
+    say(`✓ The AI read ${n} page(s).`);
+  };
+  const buildInfo = async () => {
+    const ai = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
+    const rd = addUi.read;
+    const pagesText = pagesBlock(rd.pages.filter((p) => p.chars >= 30), rd.books);
+    const ctx = { books: rd.books, name: addUi.name, language: addUi.language, hint: addUi.hint, pagesText };
+    say("AI: factions, add-ons, ways to win, contents… (this can take a minute)");
+    const ov = await ai.json(promptOverview(ctx));
+    const civs = (Array.isArray(ov.civs) ? ov.civs : []).map(String);
+    let components = Array.isArray(ov.components) && ov.components.length ? ov.components : [{ id: "base", name: "Base game", base: true, civs, pages: [] }];
+    if (!components.some((c) => c.base)) components[0].base = true;
+    say("AI: setup for every player, factions and premade setups…");
+    const su = await ai.json(promptSetup({ ...ctx, civs, components }));
+    say("AI: looking for contradictions and unclear rules…");
+    const nq = await ai.json(promptNotes({ ...ctx, components }));
+    const name = String(ov.name || addUi.name || rd.books[0].title);
+    const id = slug(addUi.name || name);
+    addUi.info = {
+      format: "rules-data/2",
+      source: `${rd.books.map((b) => b.title).join("; ")} — read from PDF ${today()}, game info by ${aiModel()}`,
+      game: { id, name, short: String(ov.short || name).slice(0, 16), books: rd.books, civs, colors: ov.colors || [], playerCount: ov.playerCount || {},
+        victoryTypes: ov.victoryTypes || [], components, toc: ov.toc || [], setup: su.setup || su || {}, notes: nq.notes || [], openQuestions: nq.openQuestions || [] },
+      pages: rd.pages.filter((p) => p.chars >= 30).map((p) => ({ book: p.book, page: p.page, headings: p.headings, text: p.text })),
+      houseRules: [],
+    };
+    addUi.json = JSON.stringify(addUi.info.game, null, 2);
+    say("✓ Done. Check the result below.");
+  };
+  const reviewPanel = () => {
+    const d = addUi.info, g = d.game;
+    const v = validateRulesData(d);
+    const exists = state.games.some((x) => x.id === g.id);
+    const ta = h("textarea", { rows: 16, class: "mono small", spellcheck: false, "aria-label": "Game info (JSON)" }, addUi.json);
+    const applyEdits = () => {
+      try { const ng = JSON.parse(ta.value); d.game = { ...ng, books: ng.books || g.books }; addUi.json = ta.value; return true; }
+      catch (e) { toast(`The game info isn't valid JSON: ${e.message}`, true); return false; }
+    };
+    const pics = () => ({ format: "page-images/1", game: d.game.id, books: [], images: addUi.read.images });
+    const list = (label, arr) => h("li", {}, h("strong", {}, `${label}: `), arr.length ? arr.join(", ") : h("span", { class: "muted" }, "none"));
+    return h("div", { class: "stack add-review" },
+      h("h3", {}, "Check before saving"),
+      h("ul", { class: "small" },
+        h("li", {}, h("strong", {}, "Game: "), `${g.name} (id ${g.id}${exists ? " — replaces the game already in the app" : ""})`),
+        h("li", {}, h("strong", {}, "Players: "), `${g.playerCount?.min ?? "?"}–${g.playerCount?.max ?? "?"}`),
+        list("Factions", g.civs || []),
+        list("Add-ons", (g.components || []).map((c) => `${c.name}${c.base ? " (base)" : ""}`)),
+        list("Ways to win", g.victoryTypes || []),
+        list("Premade setups", (g.setup?.boards || []).map((b) => b.name)),
+        h("li", {}, h("strong", {}, "Settled contradictions: "), String((g.notes || []).length), " · ", h("strong", {}, "Open questions to vote on: "), String((g.openQuestions || []).length)),
+        h("li", {}, h("strong", {}, "Pages: "), `${d.pages.length} with text`, addUi.read.images.length ? `, ${addUi.read.images.length} pictures` : "")),
+      v.errors.length ? h("div", { class: "notice" }, h("strong", {}, "Must fix: "), h("ul", { class: "small" }, v.errors.map((x) => h("li", {}, x)))) : null,
+      v.warnings.length ? h("details", {}, h("summary", { class: "small" }, `${v.warnings.length} thing(s) worth a look`), h("ul", { class: "small" }, v.warnings.map((x) => h("li", {}, x)))) : null,
+      h("details", {}, h("summary", { class: "small" }, "Edit the game info (JSON)"),
+        h("p", { class: "small muted" }, "Everything except the page text. Fix names, add a faction, remove a wrong add-on… then press Check."), ta,
+        h("button", { class: "small-btn", onclick: () => { if (applyEdits()) { toast("Checked."); draw(); } } }, "Check")),
+      h("div", { class: "row" },
+        h("button", { class: "primary", disabled: !!v.errors.length, onclick: async (e) => {
+          if (!applyEdits()) return;
+          const btn = e.currentTarget; btn.disabled = true;
+          try {
+            await importRules(d, say);
+            if (addUi.read.images.length) { await waitForGame(d.game.id); await importPictures(pics(), say); }
+            selectGame(d.game.id); toast(`${d.game.name} added.`);
+          } catch (err) { say(`✗ ${err.message}`); fail(err); }
+          btn.disabled = false;
+        } }, exists ? "Replace the game in the app" : "Save the game to the app"),
+        h("button", { onclick: () => { if (!applyEdits()) return; download(`${d.game.id}.rules.json`, JSON.stringify(d), "application/json");
+          if (addUi.read.images.length) setTimeout(() => download(`${d.game.id}.pictures.json`, JSON.stringify(pics()), "application/json"), 400); } }, "Download the files")),
+      h("p", { class: "small muted" }, "Keep the downloaded files: they're your copy, and another AI can improve them later (step 3)."));
+  };
+  draw();
+  return box;
+}
 
 /* ================================================================== darts */
 
