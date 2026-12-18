@@ -1,4 +1,5 @@
 import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL, APP_CHECK_SITE_KEY } from "./config.js";
+import { buildLinks, withLinked } from "./links.js";
 import { loadAI } from "./ai.js";
 import { FORMAT_GUIDE, validateRulesData, promptOverview, promptSetup, promptNotes, promptTranscribe, pagesBlock, slug } from "./game-format.js";
 import { DARTS_DATA } from "./darts-rules.js";
@@ -589,7 +590,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "48";
+const APP_VERSION = "49";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -2555,6 +2556,14 @@ async function answerQuestion(question, source = coreSource()) {
   return res;
 }
 
+const linkCache = {};
+function pageLinks(source) {
+  const pool = pagesOfSource(source);
+  const id = `${state.gameId}|${source}|${pool.length}`;
+  if (!linkCache[id]) linkCache[id] = buildLinks(pool, (pool.find((p) => p.book === "core") ? "core" : pool[0]?.book) || "core");
+  return linkCache[id];
+}
+
 async function answerSelected(model, question, source = coreSource()) {
   const turns = chatTurns();
   const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
@@ -2575,7 +2584,9 @@ async function answerSelected(model, question, source = coreSource()) {
     if (chosen.length >= 10) break;
     if (!chosen.includes(p)) chosen.push(p);
   }
-  return answerFrom(model, question, chosen, false, source);
+  // plus the pages these point to ("see rule 15.4", "see page 30") or that point to them
+  const linked = withLinked(chosen, pageLinks(source), byKey, 15);
+  return answerFrom(model, question, linked, false, source);
 }
 
 async function answerFrom(model, question, chosen, whole, source = coreSource()) {
@@ -2596,6 +2607,7 @@ If the material doesn't settle the question, say so plainly and suggest what the
 ${altComp() ? (source === coreSource()
   ? `RULE SOURCE: answer only from ${sourceName(source)}, the group's core rules (the pages below). Don't use outside knowledge of other rule versions. If these pages don't settle the question, set notFound or unclear to true; the group can then ask you to check ${sourceName(otherSource())}.\n`
   : `RULE SOURCE: the group's core rules are ${sourceName(coreSource())}, but they didn't settle this, so the group asked you to look in ${sourceName(source)} instead. Answer only from the ${sourceName(source)} pages below, and start the answer by saying it comes from ${sourceName(source)}, not from their core rules.\n`) : ""}IMPORTANT: these rulebooks are messy drafts. The same rule is often written in several places (general rules in the Core Rulebook, each faction's special rules in the Civilizations book, optional rules, NPC and Borg rules), sometimes differently. Never answer from the first mention you find. Search ALL the material below for every mention of the topic (the faction, the action, the add-on) before answering.
+Follow the books' cross-references ("see rule 15.4", "see page 30") to the pages they point to. Many situations are several steps that happen one after another, each with its own rules (for example a Borg attack is a space battle against the ships first and then, if the cube is still there, an invasion against the planet's nodes; an attack can be a space battle followed by a planetary invasion). Work out which steps happen, in order, and answer step by step, saying which rules apply in which step. Don't merge separate steps into one.
 A faction's or add-on's own special rule is more specific than a general rule and takes priority over it. If two official pages disagree, say so, name both pages, and say which one applies (house rules settle it if they cover it). Always mention exceptions (for example from the Borg or another add-on) when they exist.
 Check the house rules and the known differences first: if one covers the question, base the answer on it and list it in houseRulesUsed.
 ${components().length ? `This group plays with: base game${componentNames(activeComponentIds()).length ? `, ${componentNames(activeComponentIds()).join(", ")}` : ""}. Factions in play: ${civsInUse().join(", ")}. Ignore rules that only matter for factions or add-ons not listed, unless the question asks about them.` : ""}
