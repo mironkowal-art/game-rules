@@ -1,6 +1,7 @@
 import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL, APP_CHECK_SITE_KEY } from "./config.js";
 import { loadAI } from "./ai.js";
 import { FORMAT_GUIDE, validateRulesData, promptOverview, promptSetup, promptNotes, promptTranscribe, pagesBlock, slug } from "./game-format.js";
+import { DARTS_DATA } from "./darts-rules.js";
 import { MODES as DART_MODES, replay as dartsReplay, standings as dartsStandings, dartLabel, validThrow } from "./darts-engine.js";
 import {
   initializeApp, getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
@@ -408,13 +409,24 @@ async function approveViaInvite() {
 
 function stopListeners(list) { while (list.length) { try { list.pop()(); } catch { /* ignore */ } } }
 
+// Darts is one of the games: an app admin's app adds it (rules, setup, open questions) the first time it's missing.
+let dartsAdding = false;
+async function maybeAddDarts() {
+  if (dartsAdding || !isAppAdmin() || state.games.some((g) => g.id === "darts")) return;
+  dartsAdding = true;
+  try { await importRules(DARTS_DATA, () => {}); toast("🎯 Darts is now one of your games."); }
+  catch (e) { console.warn("Couldn't add Darts:", e); dartsAdding = false; }
+}
+const isDarts = () => state.gameId === "darts";
+
 function startGlobalListeners() {
   stopListeners(state.subs);
   state.subs.push(onSnapshot(collection(db, "games"), (s) => {
     state.games = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((g) => g.name));
-    if (!game() && state.games.length) { state.gameId = state.games[0].id; localStorage.setItem("gameId", state.gameId); restartHouse(); }
-    drawPickers();
+    if (!game() && state.games.length) { state.gameId = (state.games.find((g) => g.id !== "darts") || state.games[0]).id; localStorage.setItem("gameId", state.gameId); restartHouse(); }
+    drawPickers(); drawNav();
     if (!importing) refreshIf(["rules", "admin", "sets", "rooms", "stats", "decide"]);
+    if (!s.metadata?.fromCache) maybeAddDarts();
   }, fail));
   state.subs.push(onSnapshot(query(collection(db, "houses"), where("memberUids", "array-contains", uid())), (s) => {
     state.houses = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort(byText((x) => x.name));
@@ -465,7 +477,7 @@ function selectGame(id) {
   avatarCache.gid = null;
   state.gameId = id; localStorage.setItem("gameId", id);
   state.pagesFor = null;
-  restartHouse(); drawPickers(); go("#/rules");
+  restartHouse(); drawPickers(); drawNav(); go("#/rules");
 }
 
 async function loadPages() {
@@ -551,12 +563,12 @@ function drawPickers() {
     const gs = h("select", { "aria-label": "Game", onchange: () => {
       if (gs.value === "__add") { gs.value = state.gameId; go("#/addgame"); return; }
       if (gs.value === "__darts") { go("#/darts"); return; }
-      if (parseRoute().name === "darts") { if (gs.value !== state.gameId) selectGame(gs.value); else go("#/rules"); return; }
+      if (parseRoute().name === "darts" && gs.value !== "darts") { if (gs.value !== state.gameId) selectGame(gs.value); else go("#/rules"); return; }
       selectGame(gs.value);
     } }, state.games.map((g) => h("option", { value: g.id }, g.name)),
-      h("option", { value: "__darts" }, "🎯 Darts"),
+      state.games.some((g) => g.id === "darts") ? null : h("option", { value: "__darts" }, "🎯 Darts"),
       isAppAdmin() ? [h("option", { disabled: true }, "──────────"), h("option", { value: "__add" }, "＋ Add a game…")] : null);
-    gs.value = parseRoute().name === "darts" ? "__darts" : state.gameId;
+    gs.value = parseRoute().name === "darts" && !state.games.some((g) => g.id === "darts") ? "__darts" : state.gameId;
     box.append(gs);
   }
 }
@@ -565,9 +577,13 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "31";
+const APP_VERSION = "33";
 function drawNav() {
   $("nav").hidden = !approved();
+  const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
+  if (roomsLink?.firstChild) roomsLink.firstChild.textContent = isDarts() ? "Scoreboard " : "Game rooms ";
+  const dartsLink = document.querySelector('#nav a[data-route="darts"]');
+  if (dartsLink) dartsLink.hidden = isDarts();
   const v = $("app-version"); if (v) v.textContent = `v${APP_VERSION}`;
   document.querySelectorAll("[data-ai]").forEach((el) => (el.hidden = !AI_ENABLED));
   document.querySelectorAll("[data-app-admin]").forEach((el) => (el.hidden = !isAppAdmin()));
@@ -618,9 +634,9 @@ async function route() {
     switch (r.name) {
       case "sets": return viewSets(r.id);
       case "rule": return r.id === "new" ? viewRuleEdit(null) : r.sub === "edit" ? viewRuleEdit(r.id) : viewRule(r.id);
-      case "rooms": return r.id ? viewRoom(r.id) : viewRoomList();
+      case "rooms": return isDarts() ? viewDarts() : r.id ? viewRoom(r.id) : viewRoomList();
       case "decide": return viewDecide();
-      case "stats": return viewStats();
+      case "stats": return isDarts() ? viewDartsResults() : viewStats();
       case "ask": return viewAsk();
       case "books": return viewBooks(r.id, r.sub);
       default: return viewRules(r.id, r.params);
@@ -3204,7 +3220,8 @@ function dartsSetup(preset = null) {
     const move = (i, d) => { const j = i + d; if (j < 0 || j >= chosen.length) return; [chosen[i], chosen[j]] = [chosen[j], chosen[i]]; draw(); };
     box.replaceChildren(
       h("div", { class: "panel stack darts-setup" },
-        h("h2", {}, "🎯 New darts game"),
+        h("div", { class: "spread" }, h("h2", {}, "🎯 New darts game"),
+          state.games.some((g) => g.id === "darts") ? h("a", { class: "small", href: "#/rules", onclick: () => { if (!isDarts()) selectGame("darts"); } }, "📖 Rules") : null),
         modeRow,
         h("p", { class: "muted small" }, DART_MODES[mode].help),
         DART_MODES[mode].kind === "x01" ? h("label", { class: "row" }, h("input", { type: "checkbox", checked: doubleOut, onchange: (e) => { doubleOut = e.target.checked; } }), h("span", {}, "Double out")) : null,
@@ -3338,6 +3355,20 @@ async function dartsSaveResult(g, st) {
       winnerPlayerId: g.players[st.winner].playerId || null, rounds: st.round, createdAt: serverTimestamp(), createdBy: uid(), createdByName: myName() });
     if (document.querySelector(".darts")) dartsBoard(g);
   } catch (e) { delete g.savedId; dartsStore(g); fail(e); }
+}
+
+function viewDartsResults() {
+  stopListeners(state.viewSubs);
+  const box = h("div", { class: "stack" }, h("h1", {}, `Results: ${house().name} · Darts`));
+  const draw = () => box.replaceChildren(h("h1", {}, `Results: ${house().name} · Darts`), dartsHistoryPanel(),
+    h("p", {}, h("a", { class: "btn primary", href: "#/darts" }, "🎯 Open the scoreboard")));
+  state.viewSubs.push(onSnapshot(hcol("darts"), (snap) => {
+    dartsUi.history = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (toDate(b.createdAt)?.getTime() || Date.now()) - (toDate(a.createdAt)?.getTime() || Date.now()));
+    draw();
+  }, () => {}));
+  draw();
+  render(box);
 }
 
 function dartsHistoryPanel() {

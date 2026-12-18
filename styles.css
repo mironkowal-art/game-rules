@@ -67,7 +67,7 @@ label > input, label > textarea, label > select { margin-top: .25rem; color: var
 .rules-layout { display: grid; grid-template-columns: 360px 1fr; gap: 1rem; align-items: start; }
 @media (max-width: 860px) { .rules-layout { grid-template-columns: 1fr; } }
 .results { max-height: calc(100vh - 220px); overflow: auto; }
-@media (max-width: 860px) { .results { max-height: 45vh; } .rules-layout.reading > :last-child { order: -1; } }
+@media (max-width: 860px) { .results { max-height: none; overflow: visible; } .rules-layout.reading > :last-child { order: -1; } }
 .result { display: block; padding: .55rem .6rem; border-radius: 8px; text-decoration: none; color: var(--text); border: 1px solid transparent; }
 .result:hover { background: var(--panel2); }
 .result.current { border-color: var(--accent2); background: var(--panel2); }
