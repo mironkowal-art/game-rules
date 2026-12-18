@@ -583,7 +583,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "44";
+const APP_VERSION = "45";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -3861,7 +3861,9 @@ $("install").addEventListener("click", async () => {
   }
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
   const android = /android/i.test(navigator.userAgent);
+  const firefox = /firefox|fxios/i.test(navigator.userAgent);
   dialog("Install Game Rules", h("div", { class: "stack" },
+    firefox && android ? h("ol", {}, h("li", {}, "Tap the \u22ee menu in Firefox."), h("li", {}, "Tap \u201cAdd app to Home screen\u201d (in older Firefox: \u201cInstall\u201d)."), h("li", {}, "Tap \u201cAdd\u201d (or drag the icon onto your home screen).")) :
     ios ? h("ol", {}, h("li", {}, "Open this page in Safari."), h("li", {}, "Tap the Share button (square with an arrow)."), h("li", {}, "Tap \u201cAdd to Home Screen\u201d, then \u201cAdd\u201d."))
       : android ? h("ol", {}, h("li", {}, "Open this page in Chrome."), h("li", {}, "Tap the \u22ee menu at the top right."), h("li", {}, "Tap \u201cInstall app\u201d (or \u201cAdd to Home screen\u201d), then \u201cInstall\u201d."))
       : h("ol", {}, h("li", {}, "Open this page in Chrome or Edge."), h("li", {}, "Click the install icon at the right end of the address bar, or the \u22ee menu \u2192 \u201cInstall Game Rules\u201d.")),
