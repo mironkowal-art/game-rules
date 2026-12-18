@@ -461,6 +461,7 @@ function restartHouse() {
   state.houseSubs.push(onSnapshot(query(hcol("rooms"), where("game", "==", state.gameId)), (s) => {
     state.rooms = s.docs.map((d) => ({ id: d.id, ...d.data() }))
       .sort((a, b) => (toDate(b.startedAt)?.getTime() || 0) - (toDate(a.startedAt)?.getTime() || 0));
+    checkRoomSound();
     updateNavCounts();
     refreshIf(["rooms", "stats", "decide"]);
   }, fail));
@@ -472,12 +473,12 @@ function selectHouse(id) {
   state.houseId = id; localStorage.setItem("houseId", id);
   restartHouse(); drawPickers(); go("#/rooms");
 }
-function selectGame(id) {
+function selectGame(id, to = "#/rules") {
   if (id === state.gameId) return;
   avatarCache.gid = null;
   state.gameId = id; localStorage.setItem("gameId", id);
   state.pagesFor = null;
-  restartHouse(); drawPickers(); drawNav(); go("#/rules");
+  restartHouse(); drawPickers(); drawNav(); if (to) go(to);
 }
 
 async function loadPages() {
@@ -577,7 +578,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "37";
+const APP_VERSION = "38";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -755,6 +756,7 @@ async function startGuest() {
   state.subs.push(onSnapshot(hdoc("rooms", p.guestRoom), (s) => {
     const room = s.exists() ? { id: s.id, ...s.data() } : null;
     state.rooms = room ? [room] : [];
+    checkRoomSound();
     if (room && (room.game !== state.gameId || !state.houseSubs.length)) {
       state.gameId = room.game; state.pagesFor = null;
       stopListeners(state.houseSubs);
@@ -1579,7 +1581,14 @@ async function createRoom(title, rulesetId, players = [], comps = roomDefaultIds
 }
 
 async function newRoomDialog() {
-  playGameSound("room");
+  // the game can still be changed here: the window reopens with that game's add-ons, rule sets and setups
+  const gamePick = h("select", { "aria-label": "Game", onchange: async () => {
+    gamePick.closest(".dialog-bg")?.remove();
+    selectGame(gamePick.value, "#/rooms");
+    await new Promise((r) => setTimeout(r, 700));   // let the new game's rule sets load
+    newRoomDialog();
+  } }, state.games.map((g) => h("option", { value: g.id }, g.name)));
+  gamePick.value = state.gameId;
   const title = h("input", { type: "text", maxlength: 120, value: `${game().short || game().name} – ${fmtDate(new Date())}` });
   const sets = setChooser();
   const meToo = h("input", { type: "checkbox", checked: true });
@@ -1588,6 +1597,7 @@ async function newRoomDialog() {
   const comps = components().length ? componentChecklist(roomDefaultIds(), { only: owned }) : null;
   const remember = h("input", { type: "checkbox" });
   const id = await dialog("Open a game room", h("div", { class: "stack" },
+    h("label", {}, "Game", gamePick),
     h("label", {}, "Name", title),
     h("label", {}, "House rules to use", sets),
     comps ? h("div", { class: "stack-tight" },
@@ -1603,7 +1613,9 @@ async function newRoomDialog() {
         const chosen = comps ? comps.value() : houseOwnedIds();
         if (comps && remember.checked) await saveRoomDefault(chosen);
         try { localStorage.setItem("randomCivs", randomCivs.checked ? "1" : "0"); } catch {}
-        return await createRoom(title.value.trim() || game().name, sets.value, players, chosen, { randomCivs: randomCivs.checked });
+        const rid = await createRoom(title.value.trim() || game().name, sets.value, players, chosen, { randomCivs: randomCivs.checked });
+        if (rid) playGameSound("room", rid);   // the game's theme, until this room is cancelled or finished
+        return rid;
       } catch (e) { fail(e); return false; }
     } },
     { label: "Cancel", value: null }]);
@@ -1932,7 +1944,7 @@ async function startGame(r) {
       const players = current();
       if (r.randomCivs && civs.length) dealCivs(players, roomComps, false);  // anyone still without a faction gets one
       roomUi.tab[r.id] = isDarts() ? "scoreboard" : "rules";
-      playGameSound("start");
+      playGameSound("start", r.id);
       await updateDoc(hdoc("rooms", r.id), { status: "live", startedAt: serverTimestamp(), players });
       toast("Game started. Have fun!");
     } catch (e) { fail(e); }
@@ -3497,14 +3509,20 @@ async function loadGameSound(gid) {
   return soundUi.url[gid];
 }
 function stopGameSound() {
+  soundUi.roomId = null;
   if (soundUi.audio) { soundUi.audio.pause(); soundUi.audio = null; }
   soundUi.bar?.remove(); soundUi.bar = null;
 }
-async function playGameSound(moment) {
+// Music that belongs to a room stops when that room is deleted, cancelled or finished.
+function checkRoomSound() {
+  if (soundUi.roomId && !state.rooms.some((r) => r.id === soundUi.roomId && isLive(r))) stopGameSound();
+}
+async function playGameSound(moment, roomId = null) {
   if (soundMuted() || !state.gameId) return;
   const snd = await loadGameSound(state.gameId);
   if (!snd || (snd.when !== moment && snd.when !== "both")) return;
   stopGameSound();
+  soundUi.roomId = roomId;
   const a = new Audio(snd.src); a.volume = snd.volume;
   soundUi.audio = a;
   a.addEventListener("ended", stopGameSound);
