@@ -290,3 +290,13 @@ button.big.primary { font-size: 1.1rem; }
 .room-tab { flex: 1 0 auto; border-radius: 10px 10px 0 0; border-bottom: 0; background: transparent; color: var(--muted, #9aa4b2); padding: .7rem 1rem; font-weight: 600; }
 .room-tab.on { background: var(--panel, #1a2130); color: inherit; box-shadow: inset 0 3px 0 var(--accent); }
 .app-version { opacity: .6; font-size: .75rem; }
+
+/* phones: no title, both drop-downs side by side, a tighter header */
+@media (max-width: 640px) {
+  .brand { display: none; }
+  .topbar { padding: .45rem .6rem; row-gap: .35rem; }
+  .game-picker { flex-wrap: nowrap; width: 100%; }
+  .game-picker select { flex: 1 1 0; min-width: 0; width: auto; padding: .4rem .5rem; font-size: .92rem; text-overflow: ellipsis; }
+  .who { font-size: .8rem; gap: .45rem; }
+  .install-btn { padding: .2rem .55rem; font-size: .78rem; }
+}

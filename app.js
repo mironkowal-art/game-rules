@@ -565,7 +565,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "30";
+const APP_VERSION = "31";
 function drawNav() {
   $("nav").hidden = !approved();
   const v = $("app-version"); if (v) v.textContent = `v${APP_VERSION}`;
