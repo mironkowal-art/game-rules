@@ -583,7 +583,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "40";
+const APP_VERSION = "41";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -1642,10 +1642,13 @@ async function joinRoom(r) {
       const me = await playerFor(myName(), uid());
       const players = [...(r.players || [])];
       if (!players.some((p) => p.playerId === me.id)) players.push({ playerId: me.id, name: me.name, civ: "" });
-      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players, ...answer });
+      // (if the Firebase rules don't know invitations yet, join the normal way)
+      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players, ...answer })
+        .catch((e) => (Object.keys(answer).length ? updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), players }) : Promise.reject(e)));
     } else {
       // the game is already being played: follow it, without joining the (locked) player list
-      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), ...answer });
+      await updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()), ...answer })
+        .catch((e) => (Object.keys(answer).length ? updateDoc(hdoc("rooms", r.id), { participants: arrayUnion(uid()) }) : Promise.reject(e)));
     }
     setActiveRoom(r.id);
     toast("Joined."); go(`#/rooms/${r.id}`);
@@ -3516,7 +3519,7 @@ function dartsHistoryPanel() {
 // A room's host can invite house members (room.invites + room.invitedUids). The invited person's app
 // shows a pop-up and a bar with Join / No thanks, whatever page or game they're on.
 // Switched on once the Firestore rules with invitations (answersOwnInvite) are published.
-const INVITES_ON = false;
+const INVITES_ON = true;
 const inviteUi = { shown: new Set(), bar: null };
 function showInvites(rooms) {
   const pending = rooms.filter((r) => (r.invites || {})[uid()]?.status === "pending");

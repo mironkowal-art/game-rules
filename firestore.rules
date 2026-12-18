@@ -210,6 +210,13 @@ service cloud.firestore {
         function room() { return get(/databases/$(database)/documents/houses/$(hid)/rooms/$(roomId)).data; }
         // A room is "prep" (people join, players are set), then "live" (player list locked), then "ended".
         function open(r) { return r.status in ['prep', 'live']; }
+        // Invitations: invites.{uid} = {status, ...}, invitedUids = who still has to answer.
+        // Someone answering may only touch their own invitation and only take themselves off the list.
+        function answersOwnInvite() {
+          return request.resource.data.get('invites', {}).diff(resource.data.get('invites', {})).affectedKeys().hasOnly([request.auth.uid])
+            && resource.data.get('invitedUids', []).removeAll(request.resource.data.get('invitedUids', [])).hasOnly([request.auth.uid])
+            && request.resource.data.get('invitedUids', []).removeAll(resource.data.get('invitedUids', [])).size() == 0;
+        }
         function runs(r) {
           return open(r) && (r.hostUid == request.auth.uid
             || request.auth.uid in r.participants || request.auth.uid in r.get('guests', []));
@@ -236,12 +243,16 @@ service cloud.firestore {
                 && (resource.data.status == 'prep'
                     || (request.resource.data.status != 'prep' && request.resource.data.players == resource.data.players)))
             // a house member joins: while preparing they add themselves to the players; once live they only follow
-            || (inHouse(hid) && open(resource.data) && onlyChanged(['participants', 'players'])
+            || (inHouse(hid) && open(resource.data) && onlyChanged(['participants', 'players', 'invites', 'invitedUids'])
+                && answersOwnInvite()
                 && (resource.data.status == 'prep'
                     ? (request.resource.data.players.hasAll(resource.data.players) && request.resource.data.players.size() <= resource.data.players.size() + 1)
                     : request.resource.data.players == resource.data.players)
                 && request.resource.data.participants.hasAll(resource.data.participants)
                 && request.resource.data.participants.removeAll(resource.data.participants).hasOnly([request.auth.uid]))
+            // an invited house member says no (only their own invitation)
+            || (inHouse(hid) && onlyChanged(['invites', 'invitedUids']) && answersOwnInvite()
+                && request.resource.data.invites[request.auth.uid].status == 'declined')
             // a guest joins with the current guest code, adding only themselves (to the players only while preparing)
             || (myRole() == 'guest' && profile().guestHouse == hid && profile().guestRoom == roomId
                 && open(resource.data)
