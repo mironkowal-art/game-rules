@@ -56,6 +56,9 @@ const playerLabel = (p) => (p.guest ? guestLabel(p.name) : p.npc ? `${p.name} (N
 const isAppAdmin = () => state.profile?.role === "admin";
 // The Gemini model: an app admin can change it in Admin (settings/app), otherwise the one in config.js.
 const aiModel = () => (state.settings?.aiModel || "").trim() || AI_MODEL;
+// Two-step mode: when the answering model isn't the fast default, the fast model first finds the pages
+// that matter and the (slower, smarter) model only reads those, instead of the whole rulebook.
+const twoStep = () => aiModel() !== AI_MODEL;
 const house = () => state.houses.find((x) => x.id === state.houseId) || null;
 const houseRole = (hs = house()) => hs?.members?.[uid()]?.role || null;
 // The person who created a house is always one of its admins.
@@ -590,7 +593,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "49";
+const APP_VERSION = "50";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -2529,6 +2532,19 @@ const pagesOfSource = (id) => state.pages.filter((p) => (id === "official" ? !is
 async function answerQuestion(question, source = coreSource()) {
   const model = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
   await loadPages();
+  if (twoStep()) {
+    const finder = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
+    let res;
+    try { res = await answerSelected(model, question, source, finder); }
+    catch (e) {
+      // the smart model is over its free limit: answer with the fast one instead
+      if (!e?.quota) throw e;
+      toast(`${aiModel()} is busy, answering with the faster model.`);
+      res = await answerSelected(finder, question, source, finder);
+    }
+    res.source = source;
+    return res;
+  }
   const pool = pagesOfSource(source);
   const fullSize = pool.reduce((n, p) => n + (p.text || "").length, 0);
   let res = null;
@@ -2564,10 +2580,10 @@ function pageLinks(source) {
   return linkCache[id];
 }
 
-async function answerSelected(model, question, source = coreSource()) {
+async function answerSelected(model, question, source = coreSource(), finder = model) {
   const turns = chatTurns();
   const history = turns.slice(-4).map((t) => `${t.role === "user" ? "Q" : "A"}: ${t.text}`).join("\n");
-  const pick = await pickPages(model, question, history, source);
+  const pick = await pickPages(finder, question, history, source);
   const byKey = Object.fromEntries(state.pages.map((p) => [p.key, p]));
   const chosen = [];
   for (const k of pick.pages) if (byKey[k] && !chosen.includes(byKey[k])) chosen.push(byKey[k]);
@@ -3141,6 +3157,7 @@ function aiModelPanel() {
     h("h2", {}, "AI model"),
     h("p", { class: "small" }, "Google retires Gemini models every year or so. When that happens, Ask AI shows a message saying the model isn't available. Then put a newer model name here (the list is in ",
       h("a", { href: "https://firebase.google.com/docs/ai-logic/models", target: "_blank", rel: "noopener" }, "Firebase's model list"), "; pick a “flash-lite” or “flash” one), test it and save."),
+    h("p", { class: "small" }, `With the default (${AI_MODEL}), the AI reads the whole rulebook for every question. With a smarter model here, it works in two steps instead: ${AI_MODEL} quickly finds the pages that matter (plus the pages they refer to), then the smarter model reads only those and thinks. That keeps the smarter model fast. If it's over its free limit, the fast one answers.`),
     h("div", { class: "row" }, h("div", { class: "grow" }, input),
       h("button", { onclick: () => test().catch((e) => { out.textContent = `✗ ${e.message}`; }) }, "Test"),
       h("button", { class: "primary", onclick: async () => {
