@@ -1,4 +1,5 @@
 import { firebaseConfig, APP_TITLE, AI_ENABLED, AI_MODEL, APP_CHECK_SITE_KEY } from "./config.js";
+import { BENCH, BENCH_GAME, BENCH_MODELS, grade } from "./ai-bench.js";
 import { buildLinks, withLinked } from "./links.js";
 import { loadAI } from "./ai.js";
 import { FORMAT_GUIDE, validateRulesData, promptOverview, promptSetup, promptNotes, promptTranscribe, pagesBlock, slug } from "./game-format.js";
@@ -593,7 +594,7 @@ function updateNavCounts() {
   $("rooms-count").textContent = live ? String(live) : "";
   $("rooms-count").hidden = !live;
 }
-const APP_VERSION = "50";
+const APP_VERSION = "51";
 function drawNav() {
   $("nav").hidden = !approved();
   const roomsLink = document.querySelector('#nav a[data-route="rooms"]');
@@ -2529,17 +2530,20 @@ const sourceName = (id) => sourceList().find((x) => x.id === id)?.name || id;
 const pagesOfSource = (id) => state.pages.filter((p) => (id === "official" ? !isAltPage(p) && pageInUse(p) : isAltPage(p)));
 
 // source: which rulebooks to answer from ("official" or the alternative's id); default = the house's core source
-async function answerQuestion(question, source = coreSource()) {
-  const model = await loadAI(fbApp, aiModel(), APP_CHECK_SITE_KEY);
+// opt.model: use this model instead of the saved one; opt.mode: "whole" | "two" (default: two-step for any
+// model other than the fast default); opt.bench: model comparison, so no silent fallback to another model.
+async function answerQuestion(question, source = coreSource(), opt = {}) {
+  const name = opt.model || aiModel();
+  const model = await loadAI(fbApp, name, APP_CHECK_SITE_KEY);
   await loadPages();
-  if (twoStep()) {
+  if (opt.mode ? opt.mode === "two" : name !== AI_MODEL) {
     const finder = await loadAI(fbApp, AI_MODEL, APP_CHECK_SITE_KEY);
     let res;
     try { res = await answerSelected(model, question, source, finder); }
     catch (e) {
       // the smart model is over its free limit: answer with the fast one instead
-      if (!e?.quota) throw e;
-      toast(`${aiModel()} is busy, answering with the faster model.`);
+      if (!e?.quota || opt.bench) throw e;
+      toast(`${name} is busy, answering with the faster model.`);
       res = await answerSelected(finder, question, source, finder);
     }
     res.source = source;
@@ -2550,7 +2554,7 @@ async function answerQuestion(question, source = coreSource()) {
   let res = null;
   const busy = (e) => e?.quota === "minute" || /too large|token/i.test(String(e?.message || e));
   // right after the per-minute limit, skip the whole-rulebook request for 2 minutes and go straight to the pages that matter
-  if (fullSize < 650000 && Date.now() - (window.__aiBusyAt || 0) > 120000) {
+  if (fullSize < 650000 && (opt.mode === "whole" || Date.now() - (window.__aiBusyAt || 0) > 120000)) {
     try { res = await answerFrom(model, question, pool, true, source); }
     catch (e) {
       if (!busy(e)) throw e;
@@ -3016,6 +3020,7 @@ async function viewAdmin() {
       h("button", { class: "primary", onclick: async (e) => { e.currentTarget.disabled = true; try { await importRules(DARTS_DATA, () => {}); toast("Darts added."); } catch (err) { fail(err); } } }, "Add Darts to the games")),
     game() ? gameSoundPanel() : null,
     AI_ENABLED ? aiModelPanel() : null,
+    AI_ENABLED && BENCH_GAME.test(game()?.name || "") ? benchPanel() : null,
     await backupsPanel()));
 }
 
@@ -3173,6 +3178,103 @@ function aiModelPanel() {
 }
 
 
+// Compare AI models on questions from a real game night, scored against reviewed answers.
+const benchUi = { models: BENCH_MODELS.join("\n"), running: false, results: null, log: "" };
+function benchPanel() {
+  // the Admin page can be redrawn while the test runs, so always write into the elements on screen now
+  const box0 = h("div", { class: "stack", id: "bench-box" });
+  const live = (id, fallback) => document.getElementById(id) || fallback;
+  const area = h("textarea", { rows: 6, spellcheck: false, "aria-label": "Models to compare", oninput: (e) => { benchUi.models = e.target.value; } }, benchUi.models);
+  const progress = h("p", { class: "small muted", id: "bench-progress" }, benchUi.log);
+  const say = (t) => { benchUi.log = t; live("bench-progress", progress).textContent = t; };
+  const altId = () => sourceList().find((x) => x.id !== "official")?.id || "official";
+  const draw = () => {
+    const R = benchUi.results;
+    const box = live("bench-box", box0);
+    if (!R) return box.replaceChildren();
+    const rows = R.models.map((m) => {
+      const done = R.items.map((it) => it.by[m.label]).filter(Boolean);
+      const pts = done.reduce((n, x) => n + (x.score || 0), 0), of = R.items.reduce((n, it) => n + it.of, 0);
+      const okTimes = done.filter((x) => !x.error).map((x) => x.ms);
+      return { m, pct: of ? Math.round((100 * pts) / of) : 0, pts, of, sec: okTimes.length ? okTimes.reduce((a, b) => a + b, 0) / okTimes.length / 1000 : 0, errs: done.filter((x) => x.error).length };
+    }).sort((a, b) => b.pct - a.pct || a.sec - b.sec);
+    box.replaceChildren(
+      h("div", { class: "table-wrap" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Model"), h("th", {}, "Score"), h("th", {}, "Avg time"), h("th", {}, "Errors"), h("th", {}, ""))),
+        h("tbody", {}, rows.map((r, i) => h("tr", {},
+          h("td", {}, (i === 0 ? "🏆 " : "") + r.m.label),
+          h("td", {}, `${r.pct}% (${r.pts}/${r.of})`),
+          h("td", {}, r.sec ? `${r.sec.toFixed(1)} s` : "–"),
+          h("td", {}, String(r.errs)),
+          h("td", {}, h("button", { class: "small-btn", onclick: async () => {
+            try {
+              await setDoc(doc(db, "settings", "app"), { aiModel: r.m.name === AI_MODEL ? "" : r.m.name, updatedAt: serverTimestamp(), updatedByName: myName() }, { merge: true });
+              state.settings = { ...(state.settings || {}), aiModel: r.m.name === AI_MODEL ? "" : r.m.name };
+              toast(`Ask AI now uses ${r.m.name}.`);
+            } catch (e) { fail(e); }
+          } }, "Use this"))))))),
+      h("p", { class: "small muted" }, "The score checks whether each answer says the key points of the reviewed answer, so it's a rough guide: open the questions below to read the answers yourself."),
+      ...R.items.map((it) => h("details", {},
+        h("summary", {}, `${it.q} (${it.source === "alt" ? "UCR" : "official"})`),
+        h("p", { class: "small" }, h("strong", {}, "Reviewed answer: "), it.ref),
+        ...R.models.map((m) => {
+          const x = it.by[m.label];
+          if (!x) return null;
+          return h("div", { class: "item stack-tight" },
+            h("strong", {}, `${m.label}: ${x.error ? "error" : `${x.score}/${it.of}`} · ${(x.ms / 1000).toFixed(1)} s`),
+            x.error ? h("p", { class: "small muted" }, x.error) : h("div", { class: "small pre" }, x.answer),
+            x.hits ? h("p", { class: "small muted" }, x.hits.map((p) => `${p.ok ? "✓" : "✗"} ${p.label}`).join(" · ")) : null);
+        }))));
+  };
+  const run = async () => {
+    if (benchUi.running) return;
+    const models = benchUi.models.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+      const two = /\s+two-?step$/i.test(l), name = l.replace(/\s+two-?step$/i, "").trim();
+      return { label: l, name, mode: two ? "two" : name === AI_MODEL ? "whole" : "two" };
+    });
+    if (!models.length) return toast("Add at least one model.", true);
+    benchUi.running = true;
+    benchUi.results = { models, items: BENCH.map((b) => ({ ...b, of: b.points.length, by: {} })) };
+    const saved = { key: chat.key, turns: chat.turns };
+    const total = models.length * BENCH.length;
+    let n = 0;
+    try {
+      for (const m of models) {
+        for (const it of benchUi.results.items) {
+          n++;
+          say(`${n}/${total}: ${m.label}, “${it.q.slice(0, 50)}…”`);
+          chat.key = null; // no chat history in the test
+          const source = it.source === "alt" ? altId() : "official";
+          const t0 = performance.now();
+          let res = null, error = null;
+          for (let attempt = 0; attempt < 2 && !res; attempt++) {
+            try { res = await answerQuestion(it.q, source, { model: m.name, mode: m.mode, bench: true }); }
+            catch (e) {
+              error = e?.quota === "minute" ? "Over the per-minute free limit." : e?.quota === "day" ? "Over the daily free limit." : String(e?.message || e);
+              if (e?.quota === "minute" && attempt === 0) { say(`${n}/${total}: free limit, waiting 40 s…`); await new Promise((ok) => setTimeout(ok, 40000)); }
+              else break;
+            }
+          }
+          const ms = performance.now() - t0;
+          it.by[m.label] = res ? { answer: res.answer, ms, ...grade(it, res.answer) } : { error, ms, score: 0 };
+          draw();
+          await new Promise((ok) => setTimeout(ok, 3000));
+        }
+      }
+      say(`Done: ${total} answers.`);
+    } finally {
+      chat.key = saved.key; chat.turns = saved.turns;
+      benchUi.running = false;
+    }
+  };
+  draw();
+  return h("div", { class: "panel stack" },
+    h("h2", {}, "Compare AI models"),
+    h("p", { class: "small" }, `Asks each model ${BENCH.length} Star Trek questions from a real game night and scores the answers against reviewed ones. One model per line; add “two-step” to make ${AI_MODEL} find the pages first. Takes a few minutes; keep this page open. Uses your free AI limits.`),
+    area,
+    h("div", { class: "row" }, h("button", { class: "primary", onclick: () => run().catch(fail) }, "Run the test"), progress),
+    box0);
+}
 
 /* =============================================================== add a game */
 
